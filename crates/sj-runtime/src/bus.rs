@@ -942,7 +942,7 @@ impl Bus {
                 return self.math.read32(addr);
             }
         } else if addr >= 0x0400_0400 && addr < 0x0400_0520 {
-            return self.spu.read_io(addr - 0x0400_0400);
+            return self.spu.read_io(addr - 0x0400_0000);
         }
 
         match addr {
@@ -1104,7 +1104,7 @@ impl Bus {
                 return;
             }
         } else if addr >= 0x0400_0400 && addr < 0x0400_0520 {
-            self.spu.write_io(addr - 0x0400_0400, val, mask);
+            self.spu.write_io(addr - 0x0400_0000, val, mask);
             return;
         }
 

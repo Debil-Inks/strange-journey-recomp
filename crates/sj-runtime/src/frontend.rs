@@ -205,7 +205,7 @@ fn run_headless(sys: &mut NativeSystem, config: &RunConfig) -> Result<(), String
     let bot_non_black = sys.framebuffer_bottom().iter().filter(|&&p| (p & 0x00FF_FFFF) != 0).count();
 
     println!(
-        "[Headless] {} frames in {:.2}s ({:.1} FPS) | Top non-black: {} | Bottom non-black: {} | IRQs(A9/A7): {}/{} | Audio samples: {}",
+        "[Headless] {} frames in {:.2}s ({:.1} FPS) | Top non-black: {} | Bottom non-black: {} | IRQs(A9/A7): {}/{} | Audio samples: {} (non-zero: {}, peak: {})",
         total_frames,
         elapsed,
         fps,
@@ -214,6 +214,8 @@ fn run_headless(sys: &mut NativeSystem, config: &RunConfig) -> Result<(), String
         sys.arm9_irq_count(),
         sys.arm7_irq_count(),
         sys.audio_samples_generated(),
+        sys.audio_non_zero_samples(),
+        sys.audio_peak_sample(),
     );
     println!(
         "  ARM9: PC=0x{:08X} CPSR=0x{:08X} HALT={} IME={} IE=0x{:X} IF=0x{:X} recent={:08X?}",
@@ -242,54 +244,149 @@ fn run_headless(sys: &mut NativeSystem, config: &RunConfig) -> Result<(), String
 
 struct AudioSink {
     _stream: Option<cpal::Stream>,
-    ring: Arc<Mutex<VecDeque<i16>>>,
+    ring: Arc<Mutex<VecDeque<f32>>>,
+    out_rate: u32,
+    resample_pos: f64,
+    prev_l: f32,
+    prev_r: f32,
 }
 
 impl AudioSink {
     fn new() -> Self {
-        let ring = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(16384)));
+        let ring = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(16384)));
         let host = cpal::default_host();
-        let stream = host.default_output_device().and_then(|dev| {
-            let config = cpal::StreamConfig {
-                channels: 2,
-                sample_rate: cpal::SampleRate(32768),
-                buffer_size: cpal::BufferSize::Default,
-            };
-            let ring_cb = Arc::clone(&ring);
-            dev.build_output_stream(
-                &config,
-                move |data: &mut [f32], _| {
-                    if let Ok(mut q) = ring_cb.lock() {
-                        for sample in data.iter_mut() {
-                            *sample = q.pop_front().unwrap_or(0) as f32 / 32768.0;
+        let mut out_rate = 48000u32;
+
+        let stream = match host.default_output_device() {
+            Some(dev) => match dev.default_output_config() {
+                Ok(supported) => {
+                    let sample_format = supported.sample_format();
+                    let config: cpal::StreamConfig = supported.into();
+                    out_rate = config.sample_rate.0;
+                    let channels = config.channels as usize;
+                    eprintln!(
+                        "[Audio] Opening output device: {} Hz, {} ch, {:?}",
+                        out_rate, channels, sample_format
+                    );
+                    let ring_cb = Arc::clone(&ring);
+                    let build_res = match sample_format {
+                        cpal::SampleFormat::F32 => dev.build_output_stream(
+                            &config,
+                            move |data: &mut [f32], _| {
+                                if let Ok(mut q) = ring_cb.lock() {
+                                    for frame in data.chunks_mut(channels.max(1)) {
+                                        let l = q.pop_front().unwrap_or(0.0);
+                                        let r = q.pop_front().unwrap_or(0.0);
+                                        for (ci, s) in frame.iter_mut().enumerate() {
+                                            *s = if ci == 0 { l } else if ci == 1 { r } else { (l + r) * 0.5 };
+                                        }
+                                    }
+                                } else {
+                                    data.fill(0.0);
+                                }
+                            },
+                            |err| eprintln!("[Audio] Stream error: {err}"),
+                            None,
+                        ),
+                        cpal::SampleFormat::I16 => dev.build_output_stream(
+                            &config,
+                            move |data: &mut [i16], _| {
+                                if let Ok(mut q) = ring_cb.lock() {
+                                    for frame in data.chunks_mut(channels.max(1)) {
+                                        let l = (q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0) * 32767.0) as i16;
+                                        let r = (q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0) * 32767.0) as i16;
+                                        for (ci, s) in frame.iter_mut().enumerate() {
+                                            *s = if ci == 0 { l } else if ci == 1 { r } else { ((l as i32 + r as i32) / 2) as i16 };
+                                        }
+                                    }
+                                } else {
+                                    data.fill(0);
+                                }
+                            },
+                            |err| eprintln!("[Audio] Stream error: {err}"),
+                            None,
+                        ),
+                        cpal::SampleFormat::U16 => dev.build_output_stream(
+                            &config,
+                            move |data: &mut [u16], _| {
+                                if let Ok(mut q) = ring_cb.lock() {
+                                    for frame in data.chunks_mut(channels.max(1)) {
+                                        let l = ((q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16;
+                                        let r = ((q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16;
+                                        for (ci, s) in frame.iter_mut().enumerate() {
+                                            *s = if ci == 0 { l } else if ci == 1 { r } else { ((l as u32 + r as u32) / 2) as u16 };
+                                        }
+                                    }
+                                } else {
+                                    data.fill(32768);
+                                }
+                            },
+                            |err| eprintln!("[Audio] Stream error: {err}"),
+                            None,
+                        ),
+                        _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
+                    };
+                    match build_res {
+                        Ok(s) => {
+                            if let Err(e) = s.play() {
+                                eprintln!("[Audio] Failed to start stream: {e}");
+                                None
+                            } else {
+                                Some(s)
+                            }
                         }
-                    } else {
-                        data.fill(0.0);
+                        Err(e) => {
+                            eprintln!("[Audio] Failed to build stream: {e}");
+                            None
+                        }
                     }
-                },
-                |_err| {},
-                None,
-            )
-            .ok()
-            .and_then(|s| {
-                let _ = s.play();
-                Some(s)
-            })
-        });
+                }
+                Err(e) => {
+                    eprintln!("[Audio] Failed to get default output config: {e}");
+                    None
+                }
+            },
+            None => {
+                eprintln!("[Audio] No default output device found");
+                None
+            }
+        };
 
         Self {
             _stream: stream,
             ring,
+            out_rate,
+            resample_pos: 0.0,
+            prev_l: 0.0,
+            prev_r: 0.0,
         }
     }
 
-    fn push_samples(&self, samples: &[i16]) {
+    fn push_samples(&mut self, samples: &[i16]) {
+        const NDS_RATE: f64 = 32728.5;
+        let step = NDS_RATE / (self.out_rate.max(1) as f64);
+        let frames = samples.len() / 2;
+        if frames == 0 {
+            return;
+        }
         if let Ok(mut q) = self.ring.lock() {
-            for &s in samples {
-                if q.len() >= 16384 {
-                    q.pop_front();
+            // Keep max latency bounded (~4096 stereo frames = 8192 floats)
+            while q.len() > 8192 {
+                q.pop_front();
+                q.pop_front();
+            }
+            for i in 0..frames {
+                let l = samples[i * 2] as f32 / 32768.0;
+                let r = samples[i * 2 + 1] as f32 / 32768.0;
+                while self.resample_pos < 1.0 {
+                    let t = self.resample_pos as f32;
+                    q.push_back(self.prev_l + (l - self.prev_l) * t);
+                    q.push_back(self.prev_r + (r - self.prev_r) * t);
+                    self.resample_pos += step;
                 }
-                q.push_back(s);
+                self.resample_pos -= 1.0;
+                self.prev_l = l;
+                self.prev_r = r;
             }
         }
     }
@@ -300,6 +397,7 @@ struct GuiApp {
     config: RunConfig,
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    surface_size: (u32, u32),
     audio: AudioSink,
     side_by_side: bool,
     keys: u16,
@@ -364,10 +462,13 @@ impl GuiApp {
         if w == 0 || h == 0 {
             return;
         }
-        let _ = surface.resize(
-            NonZeroU32::new(w).unwrap(),
-            NonZeroU32::new(h).unwrap(),
-        );
+        if self.surface_size != (w, h) {
+            let _ = surface.resize(
+                NonZeroU32::new(w).unwrap(),
+                NonZeroU32::new(h).unwrap(),
+            );
+            self.surface_size = (w, h);
+        }
         let Ok(mut buf) = surface.buffer_mut() else {
             return;
         };
@@ -500,7 +601,10 @@ impl ApplicationHandler for GuiApp {
         let frame_dur = Duration::from_nanos(16_688_154); // ~59.9227 Hz NDS refresh
         let now = Instant::now();
         if now.duration_since(self.last_frame) >= frame_dur {
-            self.last_frame = now;
+            self.last_frame += frame_dur;
+            if now.duration_since(self.last_frame) > frame_dur * 3 {
+                self.last_frame = now;
+            }
             self.sys.set_keys(self.keys, self.ext_keys);
             self.sys.set_touch(self.touch);
             if let Err(e) = self.sys.run_frame() {
@@ -531,6 +635,7 @@ fn run_gui(sys: NativeSystem, config: RunConfig) -> Result<(), String> {
         config,
         window: None,
         surface: None,
+        surface_size: (0, 0),
         audio: AudioSink::new(),
         side_by_side: false,
         keys: 0,

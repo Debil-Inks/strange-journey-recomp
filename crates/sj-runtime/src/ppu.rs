@@ -255,6 +255,8 @@ pub struct Ppu {
     pub fb_a: Box<[u32; 256 * 192]>,
     pub fb_a_capture: Box<[u32; 256 * 192]>,
     pub fb_b: Box<[u32; 256 * 192]>,
+    pub presented_top: Box<[u32; 256 * 192]>,
+    pub presented_bottom: Box<[u32; 256 * 192]>,
 }
 
 impl Default for Ppu {
@@ -272,6 +274,8 @@ impl Ppu {
             fb_a: Box::new([0u32; 256 * 192]),
             fb_a_capture: Box::new([0u32; 256 * 192]),
             fb_b: Box::new([0u32; 256 * 192]),
+            presented_top: Box::new([0u32; 256 * 192]),
+            presented_bottom: Box::new([0u32; 256 * 192]),
         }
     }
 
@@ -290,20 +294,24 @@ impl Ppu {
         self.engines[engine.min(1)].write_io(off, val, mask);
     }
 
-    pub fn framebuffer_top(&self) -> &[u32; 256 * 192] {
+    /// Snapshot the completed frame buffers according to current `POWCNT1` bit 15
+    /// BEFORE the VBlank handler modifies registers for the next frame.
+    pub fn latch_frame(&mut self) {
         if (self.powcnt1 & 0x8000) != 0 {
-            &self.fb_a
+            self.presented_top.copy_from_slice(&self.fb_a[..]);
+            self.presented_bottom.copy_from_slice(&self.fb_b[..]);
         } else {
-            &self.fb_b
+            self.presented_top.copy_from_slice(&self.fb_b[..]);
+            self.presented_bottom.copy_from_slice(&self.fb_a[..]);
         }
     }
 
+    pub fn framebuffer_top(&self) -> &[u32; 256 * 192] {
+        &self.presented_top
+    }
+
     pub fn framebuffer_bottom(&self) -> &[u32; 256 * 192] {
-        if (self.powcnt1 & 0x8000) != 0 {
-            &self.fb_b
-        } else {
-            &self.fb_a
-        }
+        &self.presented_bottom
     }
 
     pub fn render_scanline(
@@ -1015,9 +1023,10 @@ impl Ppu {
                         let bmp_boundary = if (eng.dispcnt & (1 << 22)) != 0 { 256u32 } else { 128u32 };
                         tile_base_num * bmp_boundary + (ty * (w as u32) + tx) * 2
                     } else {
-                        let stride = if (eng.dispcnt & (1 << 5)) != 0 { 256u32 } else { 128u32 };
-                        let bx = (tile_base_num & if stride == 256 { 0x1F } else { 0xF }) * 8;
-                        let by = (tile_base_num & !if stride == 256 { 0x1F } else { 0xF }) * 8;
+                        let stride_shift = if (eng.dispcnt & (1 << 5)) != 0 { 5u32 } else { 4u32 };
+                        let stride = 8u32 << stride_shift; // 256 or 128
+                        let bx = (tile_base_num & ((1 << stride_shift) - 1)) * 8;
+                        let by = (tile_base_num >> stride_shift) * 8;
                         ((by + ty) * stride + bx + tx) * 2
                     };
                     let raw = if engine_id == 0 {

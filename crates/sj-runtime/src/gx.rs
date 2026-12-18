@@ -130,6 +130,7 @@ pub struct Gx {
 
     // Pending polygon list & swap state
     poly_list: Vec<Polygon>,
+    pending_poly_list: Vec<Polygon>,
     swap_pending: bool,
     swap_w_buffer: bool,
 
@@ -194,6 +195,7 @@ impl Gx {
             prim_type: 0,
             prim_verts: Vec::with_capacity(64),
             poly_list: Vec::with_capacity(2048),
+            pending_poly_list: Vec::with_capacity(2048),
             swap_pending: false,
             swap_w_buffer: false,
             pos_result: [0; 4],
@@ -769,7 +771,8 @@ impl Gx {
                 self.prim_verts.clear();
             }
             0x50 => {
-                // SWAP_BUFFERS
+                // SWAP_BUFFERS: snapshot current polygon list so next frame's geometry cannot collide
+                self.pending_poly_list = std::mem::take(&mut self.poly_list);
                 self.swap_pending = true;
                 self.swap_w_buffer = (p[0] & 2) != 0;
             }
@@ -934,7 +937,7 @@ impl Gx {
         let alpha_blend_en = (self.disp3dcnt & (1 << 3)) != 0;
         let fog_en = (self.disp3dcnt & (1 << 7)) != 0;
 
-        let polys = std::mem::take(&mut self.poly_list);
+        let polys = std::mem::take(&mut self.pending_poly_list);
         for poly in &polys {
             if poly.count == 3 {
                 self.rasterize_tri(&poly.verts[0], &poly.verts[1], &poly.verts[2], poly, vram, &mut depth_buf, tex_en, alpha_blend_en);
@@ -1034,7 +1037,15 @@ impl Gx {
 
                 let z = e0 * z0 + e1 * z1 + e2 * z2;
                 let idx = (py as usize) * 256 + (px as usize);
-                if z >= depth_buf[idx] || z < 0.0 || z > 1.0 {
+                let equal_depth = (poly.attr & (1 << 14)) != 0;
+                if z < 0.0 || z > 1.0 {
+                    continue;
+                }
+                if equal_depth {
+                    if z > depth_buf[idx] + 0.0005 {
+                        continue;
+                    }
+                } else if z > depth_buf[idx] {
                     continue;
                 }
 
@@ -1067,6 +1078,7 @@ impl Gx {
                 let g8 = (g * 255.0).clamp(0.0, 255.0) as u32;
                 let b8 = (b * 255.0).clamp(0.0, 255.0) as u32;
 
+                let translucent_depth_write = (poly.attr & (1 << 11)) != 0;
                 if alpha_blend_en && a < 31 && (self.fb[idx] >> 24) > 0 {
                     let dst = self.fb[idx];
                     let aa = (a as u32) + 1;
@@ -1078,9 +1090,14 @@ impl Gx {
                     let ng = ((g8 * aa + dg * inv) >> 5).min(255);
                     let nb = ((b8 * aa + db * inv) >> 5).min(255);
                     let na = a.max((dst >> 24) as u8) as u32;
+                    if translucent_depth_write {
+                        depth_buf[idx] = z;
+                    }
                     self.fb[idx] = (na << 24) | (nr << 16) | (ng << 8) | nb;
                 } else {
-                    depth_buf[idx] = z;
+                    if a == 31 || translucent_depth_write {
+                        depth_buf[idx] = z;
+                    }
                     self.fb[idx] = ((a as u32) << 24) | (r8 << 16) | (g8 << 8) | b8;
                 }
             }

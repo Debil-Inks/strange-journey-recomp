@@ -102,7 +102,16 @@ impl Emulator {
         self.bus.spu.total_samples_generated
     }
 
+    pub fn audio_non_zero_samples(&self) -> u64 {
+        self.bus.spu.non_zero_samples
+    }
+
+    pub fn audio_peak_sample(&self) -> i16 {
+        self.bus.spu.peak_sample
+    }
+
     pub fn step_frame(&mut self) -> Result<(), String> {
+        let mut spu_acc: u32 = 0;
         for y in 0..SCANLINES_PER_FRAME {
             self.bus.vcount = y;
 
@@ -111,6 +120,9 @@ impl Emulator {
 
             // Start of VBlank (y == 192)
             if y == VISIBLE_SCANLINES {
+                // Latch completed framebuffers BEFORE VBlank handler modifies POWCNT1/DISPCNT
+                self.bus.ppu.latch_frame();
+
                 self.bus.dispstat9 |= 1 << 0; // VBlank flag
                 self.bus.dispstat7 |= 1 << 0;
                 if (self.bus.dispstat9 & (1 << 3)) != 0 {
@@ -174,12 +186,28 @@ impl Emulator {
                 self.bus.if7 |= t7_irqs;
             }
 
-            // Step SPU (~2 samples per scanline at 32728 Hz / 15734 Hz)
+            // Step SPU at exact 32728.5 Hz across 263 scanlines (547 samples/frame = 263 * 2.0798)
+            spu_acc += 547;
+            let n_samples = (spu_acc / SCANLINES_PER_FRAME as u32) as usize;
+            spu_acc %= SCANLINES_PER_FRAME as u32;
             let main_ram = &self.bus.main_ram;
             let arm7_wram = &self.bus.arm7_wram;
-            self.bus.spu.tick_samples(2, |addr| match addr >> 24 {
+            let shared_wram = &self.bus.shared_wram;
+            let wramcnt = self.bus.wramcnt;
+            self.bus.spu.tick_samples(n_samples, |addr| match addr >> 24 {
                 0x02 => main_ram[(addr & 0x003F_FFFF) as usize],
-                0x03 => arm7_wram[(addr & 0xFFFF) as usize],
+                0x03 => {
+                    if addr >= 0x0380_0000 {
+                        arm7_wram[(addr & 0xFFFF) as usize]
+                    } else {
+                        match wramcnt & 3 {
+                            0 => arm7_wram[(addr & 0xFFFF) as usize],
+                            1 => shared_wram[(addr & 0x3FFF) as usize],
+                            2 => shared_wram[(0x4000 + (addr & 0x3FFF)) as usize],
+                            _ => shared_wram[(addr & 0x7FFF) as usize],
+                        }
+                    }
+                }
                 _ => 0,
             });
         }
@@ -202,24 +230,60 @@ impl Emulator {
             _ => (256, 192),
         };
         let src_a_is_3d = ((cap >> 24) & 1) != 0;
+        let read_ofs = (((cap >> 26) & 3) as usize) * 0x8000;
+        let cap_src = (cap >> 29) & 3;
+        let eva = (cap & 0x1F).min(16) as u32;
+        let evb = ((cap >> 8) & 0x1F).min(16) as u32;
+        let dispcnt_a = self.bus.ppu.read_io(0, 0);
+        let src_b_bank_idx = ((dispcnt_a >> 18) & 3) as usize;
+        let src_b_copy = match src_b_bank_idx {
+            0 => &self.bus.vram_a,
+            1 => &self.bus.vram_b,
+            2 => &self.bus.vram_c,
+            _ => &self.bus.vram_d,
+        }
+        .clone();
+        let src_fb: &[u32; 256 * 192] = if src_a_is_3d {
+            &self.bus.gx.fb
+        } else {
+            &self.bus.ppu.fb_a_capture
+        };
         let dst_bank = match bank_idx {
             0 => &mut self.bus.vram_a,
             1 => &mut self.bus.vram_b,
             2 => &mut self.bus.vram_c,
             _ => &mut self.bus.vram_d,
         };
-        let src_fb: &[u32; 256 * 192] = if src_a_is_3d {
-            &self.bus.gx.fb
-        } else {
-            &self.bus.ppu.fb_a_capture
-        };
         for y in 0..h {
             for x in 0..w {
-                let p = src_fb[y * 256 + x];
-                let r = ((p >> 19) & 0x1F) as u16;
-                let g = ((p >> 11) & 0x1F) as u16;
-                let b = ((p >> 3) & 0x1F) as u16;
-                let c15 = 0x8000 | r | (g << 5) | (b << 10);
+                let c15 = match cap_src {
+                    0 => {
+                        let p = src_fb[y * 256 + x];
+                        let r = ((p >> 19) & 0x1F) as u16;
+                        let g = ((p >> 11) & 0x1F) as u16;
+                        let b = ((p >> 3) & 0x1F) as u16;
+                        0x8000 | r | (g << 5) | (b << 10)
+                    }
+                    1 => {
+                        let roff = (read_ofs + (y * w + x) * 2) & 0x1_FFFE;
+                        u16::from_le_bytes([src_b_copy[roff], src_b_copy[roff + 1]]) | 0x8000
+                    }
+                    _ => {
+                        let p = src_fb[y * 256 + x];
+                        let ar = (p >> 19) & 0x1F;
+                        let ag = (p >> 11) & 0x1F;
+                        let ab = (p >> 3) & 0x1F;
+                        let roff = (read_ofs + (y * w + x) * 2) & 0x1_FFFE;
+                        let b15 = u16::from_le_bytes([src_b_copy[roff], src_b_copy[roff + 1]]);
+                        let br = (b15 & 0x1F) as u32;
+                        let bg = ((b15 >> 5) & 0x1F) as u32;
+                        let bb = ((b15 >> 10) & 0x1F) as u32;
+                        let r = ((ar * eva + br * evb) / 16).min(31) as u16;
+                        let g = ((ag * eva + bg * evb) / 16).min(31) as u16;
+                        let b = ((ab * eva + bb * evb) / 16).min(31) as u16;
+                        0x8000 | r | (g << 5) | (b << 10)
+                    }
+                };
                 let off = (write_ofs + (y * w + x) * 2) & 0x1_FFFE;
                 dst_bank[off] = c15 as u8;
                 dst_bank[off + 1] = (c15 >> 8) as u8;

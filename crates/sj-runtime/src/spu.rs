@@ -289,6 +289,8 @@ pub struct Spu {
     sndcap1len: u16,
     sample_buf: Vec<i16>,
     pub total_samples_generated: u64,
+    pub non_zero_samples: u64,
+    pub peak_sample: i16,
 }
 
 impl Default for Spu {
@@ -311,6 +313,8 @@ impl Spu {
             sndcap1len: 0,
             sample_buf: Vec::with_capacity(4096),
             total_samples_generated: 0,
+            non_zero_samples: 0,
+            peak_sample: 0,
         }
     }
 
@@ -449,6 +453,13 @@ impl Spu {
 
             let l = left_acc.clamp(-32768, 32767) as i16;
             let r = right_acc.clamp(-32768, 32767) as i16;
+            if l != 0 || r != 0 {
+                self.non_zero_samples += 1;
+                let pk = l.saturating_abs().max(r.saturating_abs());
+                if pk > self.peak_sample {
+                    self.peak_sample = pk;
+                }
+            }
             self.sample_buf.push(l);
             self.sample_buf.push(r);
             self.total_samples_generated += 1;
