@@ -1,0 +1,10 @@
+# Copyrighted ROMs, saves, and generated recompiled code
+*.nds
+*.sav
+*.dsv
+/target/
+/generated/
+/screenshots/
+*.png
+*.log
+*.bin

@@ -1,0 +1,379 @@
+use std::path::PathBuf;
+
+use sj_nds::NdsRom;
+
+use crate::bus::Bus;
+use crate::cpu::{Cpu, DispatchAction, RecompFn};
+use crate::dma::DmaTrigger;
+
+pub const SCANLINES_PER_FRAME: u16 = 263;
+pub const VISIBLE_SCANLINES: u16 = 192;
+pub const CYCLES_PER_SCANLINE_ARM9: i32 = 4260;
+pub const CYCLES_PER_SCANLINE_ARM7: i32 = 2130;
+
+pub type NativeSystem = Emulator;
+
+pub struct Emulator {
+    pub arm9: Cpu,
+    pub arm7: Cpu,
+    pub bus: Bus,
+    pub dispatch_arm9: fn(u32, Option<u32>) -> Option<RecompFn>,
+    pub dispatch_arm7: fn(u32) -> Option<RecompFn>,
+    pub frame_count: u64,
+    pub arm9_irqs: u64,
+    pub arm7_irqs: u64,
+}
+
+impl Emulator {
+    pub fn new(
+        rom_bytes: &[u8],
+        dispatch_arm9: fn(u32, Option<u32>) -> Option<RecompFn>,
+        dispatch_arm7: fn(u32) -> Option<RecompFn>,
+    ) -> Result<Self, String> {
+        let rom = NdsRom::from_bytes(rom_bytes.to_vec())?;
+        Ok(Self::from_rom(&rom, None, dispatch_arm9, dispatch_arm7))
+    }
+
+    pub fn from_rom(
+        rom: &NdsRom,
+        save_path: Option<PathBuf>,
+        dispatch_arm9: fn(u32, Option<u32>) -> Option<RecompFn>,
+        dispatch_arm7: fn(u32) -> Option<RecompFn>,
+    ) -> Self {
+        let mut arm9 = Cpu::new(true);
+        let mut arm7 = Cpu::new(false);
+        arm9.r[15] = rom.header.arm9_entry;
+        arm7.r[15] = rom.header.arm7_entry;
+        let bus = Bus::new(rom, save_path);
+        Self {
+            arm9,
+            arm7,
+            bus,
+            dispatch_arm9,
+            dispatch_arm7,
+            frame_count: 0,
+            arm9_irqs: 0,
+            arm7_irqs: 0,
+        }
+    }
+
+    pub fn set_keys(&mut self, key_pressed: u16, ext_pressed: u16) {
+        self.bus.keyinput = (!key_pressed) & 0x03FF;
+        self.bus.extkeyin = (self.bus.extkeyin & !0x0003) | ((!ext_pressed) & 0x0003);
+    }
+
+    pub fn set_touch(&mut self, pos: Option<(u8, u8)>) {
+        if let Some((x, y)) = pos {
+            self.bus.spi.touch_down = true;
+            self.bus.spi.touch_x = x as u16;
+            self.bus.spi.touch_y = y as u16;
+            self.bus.extkeyin &= !(1 << 6); // pen down (active low)
+        } else {
+            self.bus.spi.touch_down = false;
+            self.bus.extkeyin |= 1 << 6;
+        }
+    }
+
+    pub fn run_frame(&mut self) -> Result<(), String> {
+        self.step_frame()
+    }
+
+    pub fn framebuffer_top(&self) -> &[u32; 256 * 192] {
+        self.bus.ppu.framebuffer_top()
+    }
+
+    pub fn framebuffer_bottom(&self) -> &[u32; 256 * 192] {
+        self.bus.ppu.framebuffer_bottom()
+    }
+
+    pub fn drain_audio_samples(&mut self, dst: &mut Vec<i16>) {
+        self.bus.spu.drain_samples(dst);
+    }
+
+    pub fn arm9_irq_count(&self) -> u64 {
+        self.arm9_irqs
+    }
+
+    pub fn arm7_irq_count(&self) -> u64 {
+        self.arm7_irqs
+    }
+
+    pub fn audio_samples_generated(&self) -> u64 {
+        self.bus.spu.total_samples_generated
+    }
+
+    pub fn step_frame(&mut self) -> Result<(), String> {
+        for y in 0..SCANLINES_PER_FRAME {
+            self.bus.vcount = y;
+
+            // Update VCount match flag & IRQ
+            self.check_vcount_match(y);
+
+            // Start of VBlank (y == 192)
+            if y == VISIBLE_SCANLINES {
+                self.bus.dispstat9 |= 1 << 0; // VBlank flag
+                self.bus.dispstat7 |= 1 << 0;
+                if (self.bus.dispstat9 & (1 << 3)) != 0 {
+                    self.bus.request_irq(true, 0);
+                }
+                if (self.bus.dispstat7 & (1 << 3)) != 0 {
+                    self.bus.request_irq(false, 0);
+                }
+                self.bus.trigger_dma(true, DmaTrigger::VBlank);
+                self.bus.trigger_dma(false, DmaTrigger::VBlank);
+
+                // Perform Display Capture (DISPCAPCNT) and clear enable bit 31 on VBlank
+                self.run_display_capture();
+
+                // Swap 3D buffers on VBlank
+                self.swap_gx_buffers();
+            } else if y == 0 {
+                self.bus.dispstat9 &= !(1 << 0);
+                self.bus.dispstat7 &= !(1 << 0);
+            }
+
+            // Clear HBlank flag during active scanline
+            self.bus.dispstat9 &= !(1 << 1);
+            self.bus.dispstat7 &= !(1 << 1);
+
+            // Run active portion of scanline (interleaved in fine slices for tight ARM9/ARM7 IPC sync)
+            for _ in 0..24 {
+                self.run_slice(true, 133)?;
+                self.run_slice(false, 66)?;
+            }
+
+            // Render visible scanline
+            if y < VISIBLE_SCANLINES {
+                self.render_scanline(y);
+            }
+
+            // Enter HBlank
+            self.bus.dispstat9 |= 1 << 1;
+            self.bus.dispstat7 |= 1 << 1;
+            if (self.bus.dispstat9 & (1 << 4)) != 0 {
+                self.bus.request_irq(true, 1);
+            }
+            if (self.bus.dispstat7 & (1 << 4)) != 0 {
+                self.bus.request_irq(false, 1);
+            }
+            if y < VISIBLE_SCANLINES {
+                self.bus.trigger_dma(true, DmaTrigger::HBlank);
+            }
+
+            // Run HBlank portion of scanline
+            self.run_slice(true, CYCLES_PER_SCANLINE_ARM9 / 4)?;
+            self.run_slice(false, CYCLES_PER_SCANLINE_ARM7 / 4)?;
+
+            // Step Timers (33.513982 MHz bus clock = ~2130 cycles/scanline)
+            let t9_irqs = self.bus.timer9.step(CYCLES_PER_SCANLINE_ARM7 as u32);
+            if t9_irqs != 0 {
+                self.bus.if9 |= t9_irqs;
+            }
+            let t7_irqs = self.bus.timer7.step(CYCLES_PER_SCANLINE_ARM7 as u32);
+            if t7_irqs != 0 {
+                self.bus.if7 |= t7_irqs;
+            }
+
+            // Step SPU (~2 samples per scanline at 32728 Hz / 15734 Hz)
+            let main_ram = &self.bus.main_ram;
+            let arm7_wram = &self.bus.arm7_wram;
+            self.bus.spu.tick_samples(2, |addr| match addr >> 24 {
+                0x02 => main_ram[(addr & 0x003F_FFFF) as usize],
+                0x03 => arm7_wram[(addr & 0xFFFF) as usize],
+                _ => 0,
+            });
+        }
+
+        self.frame_count += 1;
+        Ok(())
+    }
+
+    fn run_display_capture(&mut self) {
+        let cap = self.bus.ppu.dispcapcnt;
+        if (cap & 0x8000_0000) == 0 {
+            return;
+        }
+        let bank_idx = ((cap >> 16) & 3) as usize;
+        let write_ofs = (((cap >> 18) & 3) as usize) * 0x8000;
+        let (w, h) = match (cap >> 20) & 3 {
+            0 => (128usize, 128usize),
+            1 => (256, 64),
+            2 => (256, 128),
+            _ => (256, 192),
+        };
+        let src_a_is_3d = ((cap >> 24) & 1) != 0;
+        let dst_bank = match bank_idx {
+            0 => &mut self.bus.vram_a,
+            1 => &mut self.bus.vram_b,
+            2 => &mut self.bus.vram_c,
+            _ => &mut self.bus.vram_d,
+        };
+        let src_fb: &[u32; 256 * 192] = if src_a_is_3d {
+            &self.bus.gx.fb
+        } else {
+            &self.bus.ppu.fb_a_capture
+        };
+        for y in 0..h {
+            for x in 0..w {
+                let p = src_fb[y * 256 + x];
+                let r = ((p >> 19) & 0x1F) as u16;
+                let g = ((p >> 11) & 0x1F) as u16;
+                let b = ((p >> 3) & 0x1F) as u16;
+                let c15 = 0x8000 | r | (g << 5) | (b << 10);
+                let off = (write_ofs + (y * w + x) * 2) & 0x1_FFFE;
+                dst_bank[off] = c15 as u8;
+                dst_bank[off + 1] = (c15 >> 8) as u8;
+            }
+        }
+        self.bus.ppu.dispcapcnt &= !0x8000_0000;
+    }
+
+    fn swap_gx_buffers(&mut self) {
+        let vb = crate::bus::VramBanks {
+            a: &self.bus.vram_a,
+            b: &self.bus.vram_b,
+            c: &self.bus.vram_c,
+            d: &self.bus.vram_d,
+            e: &self.bus.vram_e,
+            f: &self.bus.vram_f,
+            g: &self.bus.vram_g,
+            h: &self.bus.vram_h,
+            i: &self.bus.vram_i,
+            cnt: self.bus.vramcnt,
+        };
+        self.bus.gx.swap_buffers_on_vblank(&vb);
+    }
+
+    fn render_scanline(&mut self, y: u16) {
+        let vb = crate::bus::VramBanks {
+            a: &self.bus.vram_a,
+            b: &self.bus.vram_b,
+            c: &self.bus.vram_c,
+            d: &self.bus.vram_d,
+            e: &self.bus.vram_e,
+            f: &self.bus.vram_f,
+            g: &self.bus.vram_g,
+            h: &self.bus.vram_h,
+            i: &self.bus.vram_i,
+            cnt: self.bus.vramcnt,
+        };
+        let gx_line = self.bus.gx.scanline(y);
+        self.bus
+            .ppu
+            .render_scanline(y, &vb, &self.bus.palette, &self.bus.oam, gx_line);
+    }
+
+    fn check_vcount_match(&mut self, y: u16) {
+        let lyc9 = ((self.bus.dispstat9 >> 8) & 0xFF) | (((self.bus.dispstat9 >> 7) & 1) << 8);
+        if y == lyc9 {
+            self.bus.dispstat9 |= 1 << 2;
+            if (self.bus.dispstat9 & (1 << 5)) != 0 {
+                self.bus.request_irq(true, 2);
+            }
+        } else {
+            self.bus.dispstat9 &= !(1 << 2);
+        }
+
+        let lyc7 = ((self.bus.dispstat7 >> 8) & 0xFF) | (((self.bus.dispstat7 >> 7) & 1) << 8);
+        if y == lyc7 {
+            self.bus.dispstat7 |= 1 << 2;
+            if (self.bus.dispstat7 & (1 << 5)) != 0 {
+                self.bus.request_irq(false, 2);
+            }
+        } else {
+            self.bus.dispstat7 &= !(1 << 2);
+        }
+    }
+
+    fn run_slice(&mut self, is_arm9: bool, cycles: i32) -> Result<(), String> {
+        let cpu = if is_arm9 { &mut self.arm9 } else { &mut self.arm7 };
+        cpu.cycles = cycles;
+
+        while cpu.cycles > 0 {
+            // Check pending IRQs
+            if self.bus.irq_pending(is_arm9) {
+                cpu.halted = false;
+                if !cpu.irq_disabled() {
+                    if is_arm9 {
+                        self.arm9_irqs += 1;
+                    } else {
+                        self.arm7_irqs += 1;
+                    }
+                    cpu.enter_irq(&mut self.bus);
+                }
+            }
+
+            if cpu.halted {
+                cpu.cycles = 0;
+                break;
+            }
+
+            let pc = cpu.r[15];
+            // Check BIOS IRQ trampoline return sentinel
+            if cpu.mode() == crate::cpu::MODE_IRQ
+                && ((is_arm9 && pc == 0xFFFF_FFF0) || (!is_arm9 && pc == 0xFFFF_FFF4))
+            {
+                cpu.exit_irq_trampoline(&mut self.bus);
+                continue;
+            }
+
+            cpu.record_pc(pc);
+            let func_opt = if is_arm9 {
+                (self.dispatch_arm9)(pc, self.bus.active_ov9)
+            } else {
+                (self.dispatch_arm7)(pc)
+            };
+
+            let Some(func) = func_opt else {
+                let (ime, ie, if_) = if is_arm9 {
+                    (self.bus.ime9, self.bus.ie9, self.bus.if9)
+                } else {
+                    (self.bus.ime7, self.bus.ie7, self.bus.if7)
+                };
+                return Err(format!(
+                    "Uncompiled {} PC 0x{:08X} (frame={}, vcount={}, ov9={:?}, cpsr=0x{:08X}, lr=0x{:08X}, sp=0x{:08X}, ime={}, ie=0x{:X}, if=0x{:X}, r0..r3={:08X?}, recent={:08X?})",
+                    if is_arm9 { "ARM9" } else { "ARM7" },
+                    pc,
+                    self.frame_count,
+                    self.bus.vcount,
+                    self.bus.active_ov9,
+                    cpu.cpsr,
+                    cpu.r[14],
+                    cpu.r[13],
+                    ime,
+                    ie,
+                    if_,
+                    &cpu.r[..4],
+                    cpu.recent_trace()
+                ));
+            };
+
+            let action = func(cpu, &mut self.bus, pc);
+            if is_arm9 {
+                self.bus.dtcm_base = cpu.dtcm_base;
+                self.bus.dtcm_size = cpu.dtcm_size;
+                self.bus.itcm_size = cpu.itcm_size;
+                self.bus.dtcm_enabled = cpu.dtcm_enabled;
+                self.bus.itcm_enabled = cpu.itcm_enabled;
+            }
+            match action {
+                DispatchAction::Jump(next_pc) => {
+                    cpu.r[15] = next_pc;
+                }
+                DispatchAction::Yield(next_pc) => {
+                    cpu.r[15] = next_pc;
+                    break;
+                }
+                DispatchAction::Uncompiled(bad_pc) => {
+                    return Err(format!(
+                        "Uncompiled {} target 0x{:08X} from 0x{:08X}",
+                        if is_arm9 { "ARM9" } else { "ARM7" },
+                        bad_pc,
+                        pc
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}

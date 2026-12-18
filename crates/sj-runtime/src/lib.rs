@@ -1,0 +1,15 @@
+pub mod bios;
+pub mod bus;
+pub mod card;
+pub mod cpu;
+pub mod dma;
+pub mod frontend;
+pub mod gx;
+pub mod ipc;
+pub mod math;
+pub mod ppu;
+pub mod rtc;
+pub mod scheduler;
+pub mod spi;
+pub mod spu;
+pub mod timer;

@@ -1,0 +1,34 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sj-nds",
+    "crates/sj-recomp",
+    "crates/sj-runtime",
+    "crates/sj-game",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[profile.dev]
+opt-level = 1
+codegen-units = 16
+
+[profile.dev.package.sj-runtime]
+opt-level = 3
+
+[profile.dev.package.sj-game]
+opt-level = 0
+
+[profile.release]
+opt-level = 2
+codegen-units = 16
+lto = false
+debug = false
+
+[profile.release.package.sj-runtime]
+opt-level = 3
+
+[profile.release.package.sj-game]
+opt-level = 1

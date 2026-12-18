@@ -1,0 +1,1086 @@
+//! Nintendo DS 2D Picture Processing Unit (PPU) — Engine A (Main) and Engine B (Sub)
+//!
+//! Supports:
+//! - Display modes 0..5, Display Off, Direct VRAM LCDC display
+//! - Text BGs (4bpp, 8bpp, extended palettes)
+//! - Affine BGs (rotation/scaling)
+//! - Extended BGs (16-bit direct bitmap, 256-color bitmap, extended affine tilemap)
+//! - BG0 3D layer compositing on Engine A
+//! - OBJ sprites (normal & affine, 1D/2D mapping, 4bpp/8bpp/16-bit bitmap, semi-transparent, ext palettes)
+//! - Color Special Effects (Alpha blending, Brightness Increase, Brightness Decrease)
+//! - Master Brightness (+/-)
+//! - POWCNT1 display swap
+
+use crate::bus::VramBanks;
+
+/// Convert NDS 15-bit BGR555 to 0x00RRGGBB (softbuffer format)
+#[inline]
+pub fn rgb555_to_u32(c: u16) -> u32 {
+    let r = (c & 0x1F) as u32;
+    let g = ((c >> 5) & 0x1F) as u32;
+    let b = ((c >> 10) & 0x1F) as u32;
+    let r8 = (r << 3) | (r >> 2);
+    let g8 = (g << 3) | (g >> 2);
+    let b8 = (b << 3) | (b >> 2);
+    (r8 << 16) | (g8 << 8) | b8
+}
+
+#[inline]
+fn apply_brightness(color: u32, mode: u32, factor: u32) -> u32 {
+    if factor == 0 || mode == 0 || mode == 3 {
+        return color;
+    }
+    let f = factor.min(16);
+    let r = (color >> 16) & 0xFF;
+    let g = (color >> 8) & 0xFF;
+    let b = color & 0xFF;
+    if mode == 1 {
+        // Increase
+        let nr = r + (((255 - r) * f) >> 4);
+        let ng = g + (((255 - g) * f) >> 4);
+        let nb = b + (((255 - b) * f) >> 4);
+        (nr << 16) | (ng << 8) | nb
+    } else {
+        // Decrease
+        let nr = r - ((r * f) >> 4);
+        let ng = g - ((g * f) >> 4);
+        let nb = b - ((b * f) >> 4);
+        (nr << 16) | (ng << 8) | nb
+    }
+}
+
+#[inline]
+fn blend_colors(c1: u32, c2: u32, eva: u32, evb: u32) -> u32 {
+    let ea = eva.min(16);
+    let eb = evb.min(16);
+    let r = ((((c1 >> 16) & 0xFF) * ea + ((c2 >> 16) & 0xFF) * eb) >> 4).min(255);
+    let g = ((((c1 >> 8) & 0xFF) * ea + ((c2 >> 8) & 0xFF) * eb) >> 4).min(255);
+    let b = (((c1 & 0xFF) * ea + (c2 & 0xFF) * eb) >> 4).min(255);
+    (r << 16) | (g << 8) | b
+}
+
+#[derive(Clone, Copy, Default)]
+struct PixelLayer {
+    color: u32,
+    prio: u8,
+    layer: u8, // 0..3 = BG0..3, 4 = OBJ, 5 = Backdrop
+    semi_transparent: bool,
+    alpha: u8, // For 3D layer alpha (0..31)
+}
+
+#[derive(Clone)]
+struct PpuEngine {
+    dispcnt: u32,
+    bgcnt: [u16; 4],
+    bghofs: [u16; 4],
+    bgvofs: [u16; 4],
+    // Affine parameters for BG2 (idx 0) and BG3 (idx 1)
+    bgpa: [i16; 2],
+    bgpb: [i16; 2],
+    bgpc: [i16; 2],
+    bgpd: [i16; 2],
+    bgx: [i32; 2],
+    bgy: [i32; 2],
+    bgx_ref: [i32; 2],
+    bgy_ref: [i32; 2],
+    win0h: u16,
+    win1h: u16,
+    win0v: u16,
+    win1v: u16,
+    winin: u16,
+    winout: u16,
+    mosaic: u16,
+    bldcnt: u16,
+    bldalpha: u16,
+    bldy: u16,
+    master_bright: u16,
+}
+
+impl Default for PpuEngine {
+    fn default() -> Self {
+        Self {
+            dispcnt: 0,
+            bgcnt: [0; 4],
+            bghofs: [0; 4],
+            bgvofs: [0; 4],
+            bgpa: [0x100; 2],
+            bgpb: [0; 2],
+            bgpc: [0; 2],
+            bgpd: [0x100; 2],
+            bgx: [0; 2],
+            bgy: [0; 2],
+            bgx_ref: [0; 2],
+            bgy_ref: [0; 2],
+            win0h: 0,
+            win1h: 0,
+            win0v: 0,
+            win1v: 0,
+            winin: 0,
+            winout: 0,
+            mosaic: 0,
+            bldcnt: 0,
+            bldalpha: 0,
+            bldy: 0,
+            master_bright: 0,
+        }
+    }
+}
+
+impl PpuEngine {
+    fn read_io(&self, off: u32) -> u32 {
+        match off {
+            0x00 => self.dispcnt,
+            0x08 => (self.bgcnt[0] as u32) | ((self.bgcnt[1] as u32) << 16),
+            0x0C => (self.bgcnt[2] as u32) | ((self.bgcnt[3] as u32) << 16),
+            0x48 => (self.winin as u32) | ((self.winout as u32) << 16),
+            0x50 => (self.bldcnt as u32) | ((self.bldalpha as u32) << 16),
+            0x6C => self.master_bright as u32,
+            _ => 0,
+        }
+    }
+
+    fn write_io(&mut self, off: u32, val: u32, mask: u32) {
+        match off {
+            0x00 => {
+                self.dispcnt = (self.dispcnt & !mask) | (val & mask);
+            }
+            0x08 => {
+                let cur = (self.bgcnt[0] as u32) | ((self.bgcnt[1] as u32) << 16);
+                let next = (cur & !mask) | (val & mask);
+                self.bgcnt[0] = next as u16;
+                self.bgcnt[1] = (next >> 16) as u16;
+            }
+            0x0C => {
+                let cur = (self.bgcnt[2] as u32) | ((self.bgcnt[3] as u32) << 16);
+                let next = (cur & !mask) | (val & mask);
+                self.bgcnt[2] = next as u16;
+                self.bgcnt[3] = (next >> 16) as u16;
+            }
+            0x10..=0x1C => {
+                let idx = ((off - 0x10) >> 2) as usize;
+                let cur = (self.bghofs[idx] as u32) | ((self.bgvofs[idx] as u32) << 16);
+                let next = (cur & !mask) | (val & mask);
+                self.bghofs[idx] = next as u16 & 0x1FF;
+                self.bgvofs[idx] = (next >> 16) as u16 & 0x1FF;
+            }
+            0x20 => {
+                let cur = (self.bgpa[0] as u16 as u32) | ((self.bgpb[0] as u16 as u32) << 16);
+                let next = (cur & !mask) | (val & mask);
+                self.bgpa[0] = next as i16;
+                self.bgpb[0] = (next >> 16) as i16;
+            }
+            0x24 => {
+                let cur = (self.bgpc[0] as u16 as u32) | ((self.bgpd[0] as u16 as u32) << 16);
+                let next = (cur & !mask) | (val & mask);
+                self.bgpc[0] = next as i16;
+                self.bgpd[0] = (next >> 16) as i16;
+            }
+            0x28 => {
+                let next = ((self.bgx[0] as u32) & !mask) | (val & mask);
+                self.bgx[0] = ((next as i32) << 4) >> 4;
+                self.bgx_ref[0] = self.bgx[0];
+            }
+            0x2C => {
+                let next = ((self.bgy[0] as u32) & !mask) | (val & mask);
+                self.bgy[0] = ((next as i32) << 4) >> 4;
+                self.bgy_ref[0] = self.bgy[0];
+            }
+            0x30 => {
+                let cur = (self.bgpa[1] as u16 as u32) | ((self.bgpb[1] as u16 as u32) << 16);
+                let next = (cur & !mask) | (val & mask);
+                self.bgpa[1] = next as i16;
+                self.bgpb[1] = (next >> 16) as i16;
+            }
+            0x34 => {
+                let cur = (self.bgpc[1] as u16 as u32) | ((self.bgpd[1] as u16 as u32) << 16);
+                let next = (cur & !mask) | (val & mask);
+                self.bgpc[1] = next as i16;
+                self.bgpd[1] = (next >> 16) as i16;
+            }
+            0x38 => {
+                let next = ((self.bgx[1] as u32) & !mask) | (val & mask);
+                self.bgx[1] = ((next as i32) << 4) >> 4;
+                self.bgx_ref[1] = self.bgx[1];
+            }
+            0x3C => {
+                let next = ((self.bgy[1] as u32) & !mask) | (val & mask);
+                self.bgy[1] = ((next as i32) << 4) >> 4;
+                self.bgy_ref[1] = self.bgy[1];
+            }
+            0x40 => {
+                let cur = (self.win0h as u32) | ((self.win1h as u32) << 16);
+                let next = (cur & !mask) | (val & mask);
+                self.win0h = next as u16;
+                self.win1h = (next >> 16) as u16;
+            }
+            0x44 => {
+                let cur = (self.win0v as u32) | ((self.win1v as u32) << 16);
+                let next = (cur & !mask) | (val & mask);
+                self.win0v = next as u16;
+                self.win1v = (next >> 16) as u16;
+            }
+            0x48 => {
+                let cur = (self.winin as u32) | ((self.winout as u32) << 16);
+                let next = (cur & !mask) | (val & mask);
+                self.winin = next as u16;
+                self.winout = (next >> 16) as u16;
+            }
+            0x4C => {
+                let next = ((self.mosaic as u32) & !mask) | (val & mask);
+                self.mosaic = next as u16;
+            }
+            0x50 => {
+                let cur = (self.bldcnt as u32) | ((self.bldalpha as u32) << 16);
+                let next = (cur & !mask) | (val & mask);
+                self.bldcnt = next as u16;
+                self.bldalpha = (next >> 16) as u16;
+            }
+            0x54 => {
+                let next = ((self.bldy as u32) & !mask) | (val & mask);
+                self.bldy = next as u16 & 0x1F;
+            }
+            0x6C => {
+                let next = ((self.master_bright as u32) & !mask) | (val & mask);
+                self.master_bright = next as u16;
+            }
+            _ => {}
+        }
+    }
+}
+
+pub struct Ppu {
+    engines: [PpuEngine; 2],
+    pub powcnt1: u16,
+    pub dispcapcnt: u32,
+    pub fb_a: Box<[u32; 256 * 192]>,
+    pub fb_a_capture: Box<[u32; 256 * 192]>,
+    pub fb_b: Box<[u32; 256 * 192]>,
+}
+
+impl Default for Ppu {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Ppu {
+    pub fn new() -> Self {
+        Self {
+            engines: [PpuEngine::default(), PpuEngine::default()],
+            powcnt1: 0x820F,
+            dispcapcnt: 0,
+            fb_a: Box::new([0u32; 256 * 192]),
+            fb_a_capture: Box::new([0u32; 256 * 192]),
+            fb_b: Box::new([0u32; 256 * 192]),
+        }
+    }
+
+    pub fn read_io(&self, engine: usize, off: u32) -> u32 {
+        if engine == 0 && off == 0x64 {
+            return self.dispcapcnt;
+        }
+        self.engines[engine.min(1)].read_io(off)
+    }
+
+    pub fn write_io(&mut self, engine: usize, off: u32, val: u32, mask: u32) {
+        if engine == 0 && off == 0x64 {
+            self.dispcapcnt = (self.dispcapcnt & !mask) | (val & mask);
+            return;
+        }
+        self.engines[engine.min(1)].write_io(off, val, mask);
+    }
+
+    pub fn framebuffer_top(&self) -> &[u32; 256 * 192] {
+        if (self.powcnt1 & 0x8000) != 0 {
+            &self.fb_a
+        } else {
+            &self.fb_b
+        }
+    }
+
+    pub fn framebuffer_bottom(&self) -> &[u32; 256 * 192] {
+        if (self.powcnt1 & 0x8000) != 0 {
+            &self.fb_b
+        } else {
+            &self.fb_a
+        }
+    }
+
+    pub fn render_scanline(
+        &mut self,
+        y: u16,
+        vram: &VramBanks<'_>,
+        palette: &[u8; 0x800],
+        oam: &[u8; 0x800],
+        gx_line: &[u32; 256],
+    ) {
+        if y >= 192 {
+            return;
+        }
+        let line_off = (y as usize) * 256;
+
+        // Render Engine A
+        let capture_active = (self.dispcapcnt & 0x8000_0000) != 0;
+        let disp_mode_a = (self.engines[0].dispcnt >> 16) & 3;
+        if capture_active && disp_mode_a == 2 {
+            let mut cap_line = [0u32; 256];
+            let saved = self.engines[0].dispcnt;
+            self.engines[0].dispcnt = (saved & !(3 << 16)) | (1 << 16);
+            Self::render_engine_line(
+                0,
+                &mut self.engines[0],
+                y,
+                vram,
+                &palette[0x000..0x400],
+                &oam[0x000..0x400],
+                Some(gx_line),
+                &mut cap_line,
+            );
+            self.engines[0].dispcnt = saved;
+            self.fb_a_capture[line_off..line_off + 256].copy_from_slice(&cap_line);
+        }
+        let mut line_a = [0u32; 256];
+        Self::render_engine_line(
+            0,
+            &mut self.engines[0],
+            y,
+            vram,
+            &palette[0x000..0x400],
+            &oam[0x000..0x400],
+            Some(gx_line),
+            &mut line_a,
+        );
+        if capture_active && disp_mode_a != 2 {
+            self.fb_a_capture[line_off..line_off + 256].copy_from_slice(&line_a);
+        }
+        self.fb_a[line_off..line_off + 256].copy_from_slice(&line_a);
+
+        // Render Engine B
+        let mut line_b = [0u32; 256];
+        Self::render_engine_line(
+            1,
+            &mut self.engines[1],
+            y,
+            vram,
+            &palette[0x400..0x800],
+            &oam[0x400..0x800],
+            None,
+            &mut line_b,
+        );
+        self.fb_b[line_off..line_off + 256].copy_from_slice(&line_b);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_engine_line(
+        engine_id: usize,
+        eng: &mut PpuEngine,
+        y: u16,
+        vram: &VramBanks<'_>,
+        pal: &[u8],
+        oam: &[u8],
+        gx_line: Option<&[u32; 256]>,
+        out: &mut [u32; 256],
+    ) {
+        if y == 0 {
+            eng.bgx_ref = eng.bgx;
+            eng.bgy_ref = eng.bgy;
+        }
+
+        let disp_mode = (eng.dispcnt >> 16) & 3;
+        let mb_mode = ((eng.master_bright >> 14) & 3) as u32;
+        let mb_factor = (eng.master_bright & 0x1F) as u32;
+
+        // Display mode 0: Display Off (white screen)
+        if disp_mode == 0 {
+            let c = apply_brightness(0x00FFFFFF, mb_mode, mb_factor);
+            out.fill(c);
+            return;
+        }
+
+        // Display mode 2 (Engine A only): Direct VRAM display (LCDC)
+        if disp_mode == 2 && engine_id == 0 {
+            let bank = ((eng.dispcnt >> 18) & 3) as usize;
+            let base = (y as u32) * 256 * 2;
+            for x in 0..256usize {
+                let raw = vram.read_lcdc_u16(bank, base + (x as u32) * 2);
+                out[x] = apply_brightness(rgb555_to_u32(raw), mb_mode, mb_factor);
+            }
+            return;
+        }
+
+        // Normal 2D/3D display (mode 1)
+        let backdrop_raw = u16::from_le_bytes([pal[0], pal[1]]);
+        let backdrop_col = rgb555_to_u32(backdrop_raw);
+
+        let mut top = [PixelLayer {
+            color: backdrop_col,
+            prio: 4,
+            layer: 5,
+            semi_transparent: false,
+            alpha: 31,
+        }; 256];
+        let mut bot = top;
+
+        let push_pixel = |x: usize,
+                          color: u32,
+                          prio: u8,
+                          layer: u8,
+                          semi: bool,
+                          alpha: u8,
+                          top: &mut [PixelLayer; 256],
+                          bot: &mut [PixelLayer; 256]| {
+            let cur_top = top[x];
+            if prio < cur_top.prio || (prio == cur_top.prio && layer < cur_top.layer) {
+                bot[x] = cur_top;
+                top[x] = PixelLayer {
+                    color,
+                    prio,
+                    layer,
+                    semi_transparent: semi,
+                    alpha,
+                };
+            } else {
+                let cur_bot = bot[x];
+                if prio < cur_bot.prio || (prio == cur_bot.prio && layer < cur_bot.layer) {
+                    bot[x] = PixelLayer {
+                        color,
+                        prio,
+                        layer,
+                        semi_transparent: semi,
+                        alpha,
+                    };
+                }
+            }
+        };
+
+        let bg_mode = eng.dispcnt & 7;
+        let bg0_3d = engine_id == 0 && (eng.dispcnt & (1 << 3)) != 0;
+
+        // Render BGs 0..3
+        for bg in 0..4usize {
+            if (eng.dispcnt & (1 << (8 + bg))) == 0 {
+                continue;
+            }
+            let cnt = eng.bgcnt[bg];
+            let prio = (cnt & 3) as u8;
+
+            if bg == 0 && bg0_3d {
+                if let Some(gx) = gx_line {
+                    for x in 0..256 {
+                        let px = gx[x];
+                        let a = (px >> 24) as u8;
+                        if a > 0 {
+                            push_pixel(x, px & 0x00FF_FFFF, prio, 0, a < 31, a, &mut top, &mut bot);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let is_text = match bg_mode {
+                0 => true,
+                1 => bg < 3,
+                2 => bg < 2,
+                3 => bg < 3,
+                4 => bg < 2,
+                5 => bg < 2,
+                _ => false,
+            };
+
+            let is_affine = match bg_mode {
+                1 => bg == 3,
+                2 => bg == 2 || bg == 3,
+                4 => bg == 2,
+                _ => false,
+            };
+
+            let is_extended = match bg_mode {
+                3 => bg == 3,
+                4 => bg == 3,
+                5 => bg == 2 || bg == 3,
+                _ => false,
+            };
+
+            if is_text {
+                Self::render_text_bg(engine_id, eng, bg, y, vram, pal, prio, &mut top, &mut bot, &push_pixel);
+            } else if is_affine {
+                Self::render_affine_bg(engine_id, eng, bg, vram, pal, prio, &mut top, &mut bot, &push_pixel);
+            } else if is_extended {
+                Self::render_extended_bg(engine_id, eng, bg, vram, pal, prio, &mut top, &mut bot, &push_pixel);
+            }
+        }
+
+        // Advance affine reference points for BG2 and BG3
+        for i in 0..2 {
+            eng.bgx_ref[i] = eng.bgx_ref[i].wrapping_add(eng.bgpb[i] as i32);
+            eng.bgy_ref[i] = eng.bgy_ref[i].wrapping_add(eng.bgpd[i] as i32);
+        }
+
+        // Render OBJs if enabled
+        if (eng.dispcnt & (1 << 12)) != 0 {
+            Self::render_objs(engine_id, eng, y, vram, pal, oam, &mut top, &mut bot, &push_pixel);
+        }
+
+        // Color special effects & master brightness
+        let bld_mode = (eng.bldcnt >> 6) & 3;
+        let eva = (eng.bldalpha & 0x1F) as u32;
+        let evb = ((eng.bldalpha >> 8) & 0x1F) as u32;
+        let evy = (eng.bldy & 0x1F) as u32;
+
+        for x in 0..256 {
+            let t = top[x];
+            let b = bot[x];
+            let target1 = (eng.bldcnt & (1 << t.layer)) != 0;
+            let target2 = (eng.bldcnt & (1 << (8 + b.layer))) != 0;
+
+            let mut color = t.color;
+
+            if t.layer == 0 && bg0_3d && t.alpha < 31 && target2 {
+                // 3D alpha blending with 2D layer below
+                let a = (t.alpha as u32) + 1;
+                let inv = 32 - a;
+                let r = ((((t.color >> 16) & 0xFF) * a + ((b.color >> 16) & 0xFF) * inv) >> 5).min(255);
+                let g = ((((t.color >> 8) & 0xFF) * a + ((b.color >> 8) & 0xFF) * inv) >> 5).min(255);
+                let bl = (((t.color & 0xFF) * a + (b.color & 0xFF) * inv) >> 5).min(255);
+                color = (r << 16) | (g << 8) | bl;
+            } else if t.semi_transparent && target2 {
+                color = blend_colors(t.color, b.color, eva, evb);
+            } else if target1 {
+                match bld_mode {
+                    1 if target2 => color = blend_colors(t.color, b.color, eva, evb),
+                    2 => color = apply_brightness(t.color, 1, evy),
+                    3 => color = apply_brightness(t.color, 2, evy),
+                    _ => {}
+                }
+            }
+
+            out[x] = apply_brightness(color, mb_mode, mb_factor);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_text_bg<F>(
+        engine_id: usize,
+        eng: &PpuEngine,
+        bg: usize,
+        y: u16,
+        vram: &VramBanks<'_>,
+        pal: &[u8],
+        prio: u8,
+        top: &mut [PixelLayer; 256],
+        bot: &mut [PixelLayer; 256],
+        push_pixel: &F,
+    ) where
+        F: Fn(usize, u32, u8, u8, bool, u8, &mut [PixelLayer; 256], &mut [PixelLayer; 256]),
+    {
+        let cnt = eng.bgcnt[bg];
+        let char_base = (((cnt >> 2) & 0xF) as u32) * 0x4000
+            + if engine_id == 0 {
+                (((eng.dispcnt >> 24) & 7) as u32) * 0x10000
+            } else {
+                0
+            };
+        let screen_base = (((cnt >> 8) & 0x1F) as u32) * 0x800
+            + if engine_id == 0 {
+                (((eng.dispcnt >> 27) & 7) as u32) * 0x10000
+            } else {
+                0
+            };
+        let is_8bpp = (cnt & (1 << 7)) != 0;
+        let ext_pal_en = (eng.dispcnt & (1 << 30)) != 0;
+        let size = (cnt >> 14) & 3;
+        let (width_mask, height_mask) = match size {
+            0 => (255u32, 255u32),
+            1 => (511, 255),
+            2 => (255, 511),
+            _ => (511, 511),
+        };
+
+        let sy = ((y as u32) + (eng.bgvofs[bg] as u32)) & height_mask;
+        let tile_y = (sy >> 3) & 31;
+        let fine_y = sy & 7;
+        let screen_y_off = if sy >= 256 {
+            if size == 3 {
+                0x1000u32
+            } else {
+                0x800u32
+            }
+        } else {
+            0
+        };
+
+        let ext_slot = if bg < 2 && (cnt & (1 << 13)) != 0 {
+            bg + 2
+        } else {
+            bg
+        };
+
+        for x in 0..256usize {
+            let sx = ((x as u32) + (eng.bghofs[bg] as u32)) & width_mask;
+            let tile_x = (sx >> 3) & 31;
+            let fine_x = sx & 7;
+            let screen_x_off = if sx >= 256 { 0x800u32 } else { 0 };
+
+            let map_addr = screen_base + screen_x_off + screen_y_off + (tile_y * 32 + tile_x) * 2;
+            let entry = if engine_id == 0 {
+                vram.read_bg_a_u16(map_addr)
+            } else {
+                vram.read_bg_b_u16(map_addr)
+            };
+
+            let tile_num = (entry & 0x3FF) as u32;
+            let hflip = (entry & (1 << 10)) != 0;
+            let vflip = (entry & (1 << 11)) != 0;
+            let pal_num = ((entry >> 12) & 0xF) as u32;
+
+            let tx = if hflip { 7 - fine_x } else { fine_x };
+            let ty = if vflip { 7 - fine_y } else { fine_y };
+
+            let color_raw = if is_8bpp {
+                let addr = char_base + tile_num * 64 + ty * 8 + tx;
+                let idx = if engine_id == 0 {
+                    vram.read_bg_a_u8(addr)
+                } else {
+                    vram.read_bg_b_u8(addr)
+                };
+                if idx == 0 {
+                    continue;
+                }
+                if ext_pal_en {
+                    let off = (pal_num * 256 + idx as u32) * 2;
+                    if engine_id == 0 {
+                        vram.read_bg_ext_pal_a(ext_slot, off)
+                    } else {
+                        vram.read_bg_ext_pal_b(ext_slot, off)
+                    }
+                } else {
+                    let po = (idx as usize) * 2;
+                    u16::from_le_bytes([pal[po], pal[po + 1]])
+                }
+            } else {
+                let addr = char_base + tile_num * 32 + ty * 4 + (tx >> 1);
+                let b = if engine_id == 0 {
+                    vram.read_bg_a_u8(addr)
+                } else {
+                    vram.read_bg_b_u8(addr)
+                };
+                let idx = if (tx & 1) == 0 { b & 0xF } else { b >> 4 };
+                if idx == 0 {
+                    continue;
+                }
+                let po = ((pal_num * 16 + idx as u32) as usize) * 2;
+                u16::from_le_bytes([pal[po], pal[po + 1]])
+            };
+
+            push_pixel(x, rgb555_to_u32(color_raw), prio, bg as u8, false, 31, top, bot);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_affine_bg<F>(
+        engine_id: usize,
+        eng: &PpuEngine,
+        bg: usize,
+        vram: &VramBanks<'_>,
+        pal: &[u8],
+        prio: u8,
+        top: &mut [PixelLayer; 256],
+        bot: &mut [PixelLayer; 256],
+        push_pixel: &F,
+    ) where
+        F: Fn(usize, u32, u8, u8, bool, u8, &mut [PixelLayer; 256], &mut [PixelLayer; 256]),
+    {
+        let aff = bg - 2;
+        let cnt = eng.bgcnt[bg];
+        let char_base = (((cnt >> 2) & 0xF) as u32) * 0x4000
+            + if engine_id == 0 {
+                (((eng.dispcnt >> 24) & 7) as u32) * 0x10000
+            } else {
+                0
+            };
+        let screen_base = (((cnt >> 8) & 0x1F) as u32) * 0x800
+            + if engine_id == 0 {
+                (((eng.dispcnt >> 27) & 7) as u32) * 0x10000
+            } else {
+                0
+            };
+        let wrap = (cnt & (1 << 13)) != 0;
+        let dim = 128i32 << ((cnt >> 14) & 3);
+        let tiles_per_row = (dim >> 3) as u32;
+
+        let mut rx = eng.bgx_ref[aff];
+        let mut ry = eng.bgy_ref[aff];
+        let pa = eng.bgpa[aff] as i32;
+        let pc = eng.bgpc[aff] as i32;
+
+        for x in 0..256usize {
+            let mut tx = rx >> 8;
+            let mut ty = ry >> 8;
+            rx = rx.wrapping_add(pa);
+            ry = ry.wrapping_add(pc);
+
+            if wrap {
+                tx &= dim - 1;
+                ty &= dim - 1;
+            } else if tx < 0 || ty < 0 || tx >= dim || ty >= dim {
+                continue;
+            }
+
+            let map_addr = screen_base + ((ty as u32 >> 3) * tiles_per_row + (tx as u32 >> 3));
+            let tile_num = if engine_id == 0 {
+                vram.read_bg_a_u8(map_addr)
+            } else {
+                vram.read_bg_b_u8(map_addr)
+            } as u32;
+
+            let pix_addr = char_base + tile_num * 64 + ((ty as u32 & 7) * 8) + (tx as u32 & 7);
+            let idx = if engine_id == 0 {
+                vram.read_bg_a_u8(pix_addr)
+            } else {
+                vram.read_bg_b_u8(pix_addr)
+            };
+            if idx == 0 {
+                continue;
+            }
+            let po = (idx as usize) * 2;
+            let raw = u16::from_le_bytes([pal[po], pal[po + 1]]);
+            push_pixel(x, rgb555_to_u32(raw), prio, bg as u8, false, 31, top, bot);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_extended_bg<F>(
+        engine_id: usize,
+        eng: &PpuEngine,
+        bg: usize,
+        vram: &VramBanks<'_>,
+        pal: &[u8],
+        prio: u8,
+        top: &mut [PixelLayer; 256],
+        bot: &mut [PixelLayer; 256],
+        push_pixel: &F,
+    ) where
+        F: Fn(usize, u32, u8, u8, bool, u8, &mut [PixelLayer; 256], &mut [PixelLayer; 256]),
+    {
+        let aff = bg - 2;
+        let cnt = eng.bgcnt[bg];
+        let is_bitmap = (cnt & (1 << 7)) != 0;
+        let is_direct = (cnt & (1 << 2)) != 0;
+        let wrap = (cnt & (1 << 13)) != 0;
+        let size = (cnt >> 14) & 3;
+
+        let mut rx = eng.bgx_ref[aff];
+        let mut ry = eng.bgy_ref[aff];
+        let pa = eng.bgpa[aff] as i32;
+        let pc = eng.bgpc[aff] as i32;
+
+        if is_bitmap {
+            let (w, h) = match size {
+                0 => (128i32, 128i32),
+                1 => (256, 256),
+                2 => (512, 256),
+                _ => (512, 512),
+            };
+            let base = (((cnt >> 8) & 0x1F) as u32) * 0x4000;
+            for x in 0..256usize {
+                let mut tx = rx >> 8;
+                let mut ty = ry >> 8;
+                rx = rx.wrapping_add(pa);
+                ry = ry.wrapping_add(pc);
+
+                if wrap {
+                    tx &= w - 1;
+                    ty &= h - 1;
+                } else if tx < 0 || ty < 0 || tx >= w || ty >= h {
+                    continue;
+                }
+
+                if is_direct {
+                    // 16-bit direct color bitmap
+                    let addr = base + ((ty as u32) * (w as u32) + (tx as u32)) * 2;
+                    let raw = if engine_id == 0 {
+                        vram.read_bg_a_u16(addr)
+                    } else {
+                        vram.read_bg_b_u16(addr)
+                    };
+                    if (raw & 0x8000) == 0 {
+                        continue;
+                    }
+                    push_pixel(x, rgb555_to_u32(raw), prio, bg as u8, false, 31, top, bot);
+                } else {
+                    // 256-color bitmap
+                    let addr = base + (ty as u32) * (w as u32) + (tx as u32);
+                    let idx = if engine_id == 0 {
+                        vram.read_bg_a_u8(addr)
+                    } else {
+                        vram.read_bg_b_u8(addr)
+                    };
+                    if idx == 0 {
+                        continue;
+                    }
+                    let po = (idx as usize) * 2;
+                    let raw = u16::from_le_bytes([pal[po], pal[po + 1]]);
+                    push_pixel(x, rgb555_to_u32(raw), prio, bg as u8, false, 31, top, bot);
+                }
+            }
+        } else {
+            // Extended 16-bit affine tilemap
+            let dim = 128i32 << size;
+            let tiles_per_row = (dim >> 3) as u32;
+            let char_base = (((cnt >> 2) & 0xF) as u32) * 0x4000
+                + if engine_id == 0 {
+                    (((eng.dispcnt >> 24) & 7) as u32) * 0x10000
+                } else {
+                    0
+                };
+            let screen_base = (((cnt >> 8) & 0x1F) as u32) * 0x800
+                + if engine_id == 0 {
+                    (((eng.dispcnt >> 27) & 7) as u32) * 0x10000
+                } else {
+                    0
+                };
+            let ext_pal_en = (eng.dispcnt & (1 << 30)) != 0;
+
+            for x in 0..256usize {
+                let mut tx = rx >> 8;
+                let mut ty = ry >> 8;
+                rx = rx.wrapping_add(pa);
+                ry = ry.wrapping_add(pc);
+
+                if wrap {
+                    tx &= dim - 1;
+                    ty &= dim - 1;
+                } else if tx < 0 || ty < 0 || tx >= dim || ty >= dim {
+                    continue;
+                }
+
+                let map_addr = screen_base + ((ty as u32 >> 3) * tiles_per_row + (tx as u32 >> 3)) * 2;
+                let entry = if engine_id == 0 {
+                    vram.read_bg_a_u16(map_addr)
+                } else {
+                    vram.read_bg_b_u16(map_addr)
+                };
+                let tile_num = (entry & 0x3FF) as u32;
+                let hflip = (entry & (1 << 10)) != 0;
+                let vflip = (entry & (1 << 11)) != 0;
+                let pal_num = ((entry >> 12) & 0xF) as u32;
+                let fx = if hflip { 7 - (tx as u32 & 7) } else { tx as u32 & 7 };
+                let fy = if vflip { 7 - (ty as u32 & 7) } else { ty as u32 & 7 };
+
+                let pix_addr = char_base + tile_num * 64 + fy * 8 + fx;
+                let idx = if engine_id == 0 {
+                    vram.read_bg_a_u8(pix_addr)
+                } else {
+                    vram.read_bg_b_u8(pix_addr)
+                };
+                if idx == 0 {
+                    continue;
+                }
+                let raw = if ext_pal_en {
+                    let off = (pal_num * 256 + idx as u32) * 2;
+                    if engine_id == 0 {
+                        vram.read_bg_ext_pal_a(bg, off)
+                    } else {
+                        vram.read_bg_ext_pal_b(bg, off)
+                    }
+                } else {
+                    let po = (idx as usize) * 2;
+                    u16::from_le_bytes([pal[po], pal[po + 1]])
+                };
+                push_pixel(x, rgb555_to_u32(raw), prio, bg as u8, false, 31, top, bot);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_objs<F>(
+        engine_id: usize,
+        eng: &PpuEngine,
+        y: u16,
+        vram: &VramBanks<'_>,
+        pal: &[u8],
+        oam: &[u8],
+        top: &mut [PixelLayer; 256],
+        bot: &mut [PixelLayer; 256],
+        push_pixel: &F,
+    ) where
+        F: Fn(usize, u32, u8, u8, bool, u8, &mut [PixelLayer; 256], &mut [PixelLayer; 256]),
+    {
+        const OBJ_SIZES: [[(i32, i32); 4]; 3] = [
+            [(8, 8), (16, 16), (32, 32), (64, 64)],
+            [(16, 8), (32, 8), (32, 16), (64, 32)],
+            [(8, 16), (8, 32), (16, 32), (32, 64)],
+        ];
+
+        let obj_1d_tile = (eng.dispcnt & (1 << 4)) != 0;
+        let tile_boundary = 32u32 << ((eng.dispcnt >> 20) & 3);
+        let ext_pal_en = (eng.dispcnt & (1 << 31)) != 0;
+
+        let mut obj_drawn = [false; 256];
+
+        for i in 0..128usize {
+            let off = i * 8;
+            let attr0 = u16::from_le_bytes([oam[off], oam[off + 1]]);
+            let attr1 = u16::from_le_bytes([oam[off + 2], oam[off + 3]]);
+            let attr2 = u16::from_le_bytes([oam[off + 4], oam[off + 5]]);
+
+            let rot_scale = (attr0 & (1 << 8)) != 0;
+            let double_size_or_disable = (attr0 & (1 << 9)) != 0;
+            if !rot_scale && double_size_or_disable {
+                continue; // Disabled
+            }
+
+            let obj_mode = (attr0 >> 10) & 3;
+            if obj_mode == 2 {
+                continue; // OBJ window (not rendered as visible pixel)
+            }
+            let semi_transparent = obj_mode == 1;
+            let is_bitmap = obj_mode == 3;
+            let is_8bpp = (attr0 & (1 << 13)) != 0;
+            let shape = ((attr0 >> 14) & 3) as usize;
+            let size = ((attr1 >> 14) & 3) as usize;
+            if shape >= 3 {
+                continue;
+            }
+            let (w, h) = OBJ_SIZES[shape][size];
+            let (bound_w, bound_h) = if rot_scale && double_size_or_disable {
+                (w * 2, h * 2)
+            } else {
+                (w, h)
+            };
+
+            let mut sy = (attr0 & 0xFF) as i32;
+            if sy >= 192 {
+                sy -= 256;
+            }
+            let yi = y as i32;
+            if yi < sy || yi >= sy + bound_h {
+                continue;
+            }
+
+            let mut sx = (attr1 & 0x1FF) as i32;
+            if sx >= 256 {
+                sx -= 512;
+            }
+
+            let tile_base_num = (attr2 & 0x3FF) as u32;
+            let prio = ((attr2 >> 10) & 3) as u8;
+            let pal_num = ((attr2 >> 12) & 0xF) as u32;
+
+            // Affine parameters if rot_scale
+            let (pa, pb, pc, pd) = if rot_scale {
+                let p_idx = ((attr1 >> 9) & 0x1F) as usize;
+                let base = p_idx * 32;
+                let pa = i16::from_le_bytes([oam[base + 6], oam[base + 7]]) as i32;
+                let pb = i16::from_le_bytes([oam[base + 14], oam[base + 15]]) as i32;
+                let pc = i16::from_le_bytes([oam[base + 22], oam[base + 23]]) as i32;
+                let pd = i16::from_le_bytes([oam[base + 30], oam[base + 31]]) as i32;
+                (pa, pb, pc, pd)
+            } else {
+                (0x100, 0, 0, 0x100)
+            };
+
+            let hflip = !rot_scale && (attr1 & (1 << 12)) != 0;
+            let vflip = !rot_scale && (attr1 & (1 << 13)) != 0;
+
+            let local_y = yi - sy;
+            for local_x in 0..bound_w {
+                let screen_x = sx + local_x;
+                if !(0..256).contains(&screen_x) {
+                    continue;
+                }
+                let ux = screen_x as usize;
+                if obj_drawn[ux] {
+                    continue;
+                }
+
+                let (tx, ty) = if rot_scale {
+                    let dx = local_x - (bound_w / 2);
+                    let dy = local_y - (bound_h / 2);
+                    let rx = ((pa * dx + pb * dy) >> 8) + (w / 2);
+                    let ry = ((pc * dx + pd * dy) >> 8) + (h / 2);
+                    if rx < 0 || ry < 0 || rx >= w || ry >= h {
+                        continue;
+                    }
+                    (rx as u32, ry as u32)
+                } else {
+                    let rx = if hflip { w - 1 - local_x } else { local_x };
+                    let ry = if vflip { h - 1 - local_y } else { local_y };
+                    (rx as u32, ry as u32)
+                };
+
+                let color_raw = if is_bitmap {
+                    let obj_1d_bmp = (eng.dispcnt & (1 << 6)) != 0;
+                    let addr = if obj_1d_bmp {
+                        let bmp_boundary = if (eng.dispcnt & (1 << 22)) != 0 { 256u32 } else { 128u32 };
+                        tile_base_num * bmp_boundary + (ty * (w as u32) + tx) * 2
+                    } else {
+                        let stride = if (eng.dispcnt & (1 << 5)) != 0 { 256u32 } else { 128u32 };
+                        let bx = (tile_base_num & if stride == 256 { 0x1F } else { 0xF }) * 8;
+                        let by = (tile_base_num & !if stride == 256 { 0x1F } else { 0xF }) * 8;
+                        ((by + ty) * stride + bx + tx) * 2
+                    };
+                    let raw = if engine_id == 0 {
+                        vram.read_obj_a_u16(addr)
+                    } else {
+                        vram.read_obj_b_u16(addr)
+                    };
+                    if (raw & 0x8000) == 0 {
+                        continue;
+                    }
+                    raw
+                } else if is_8bpp {
+                    let tile_x = tx >> 3;
+                    let tile_y = ty >> 3;
+                    let addr = if obj_1d_tile {
+                        tile_base_num * tile_boundary + (tile_y * ((w as u32) >> 3) + tile_x) * 64 + (ty & 7) * 8 + (tx & 7)
+                    } else {
+                        let row_tile = (tile_base_num & !1) * 32 + tile_y * 1024 + tile_x * 64;
+                        row_tile + (ty & 7) * 8 + (tx & 7)
+                    };
+                    let idx = if engine_id == 0 {
+                        vram.read_obj_a_u8(addr)
+                    } else {
+                        vram.read_obj_b_u8(addr)
+                    };
+                    if idx == 0 {
+                        continue;
+                    }
+                    if ext_pal_en {
+                        let po = (pal_num * 256 + idx as u32) * 2;
+                        if engine_id == 0 {
+                            vram.read_obj_ext_pal_a(po)
+                        } else {
+                            vram.read_obj_ext_pal_b(po)
+                        }
+                    } else {
+                        let po = 0x200 + (idx as usize) * 2;
+                        u16::from_le_bytes([pal[po], pal[po + 1]])
+                    }
+                } else {
+                    let tile_x = tx >> 3;
+                    let tile_y = ty >> 3;
+                    let addr = if obj_1d_tile {
+                        tile_base_num * tile_boundary + (tile_y * ((w as u32) >> 3) + tile_x) * 32 + (ty & 7) * 4 + ((tx & 7) >> 1)
+                    } else {
+                        tile_base_num * 32 + tile_y * 1024 + tile_x * 32 + (ty & 7) * 4 + ((tx & 7) >> 1)
+                    };
+                    let b = if engine_id == 0 {
+                        vram.read_obj_a_u8(addr)
+                    } else {
+                        vram.read_obj_b_u8(addr)
+                    };
+                    let idx = if (tx & 1) == 0 { b & 0xF } else { b >> 4 };
+                    if idx == 0 {
+                        continue;
+                    }
+                    let po = 0x200 + ((pal_num * 16 + idx as u32) as usize) * 2;
+                    u16::from_le_bytes([pal[po], pal[po + 1]])
+                };
+
+                obj_drawn[ux] = true;
+                push_pixel(ux, rgb555_to_u32(color_raw), prio, 4, semi_transparent, 31, top, bot);
+            }
+        }
+    }
+}

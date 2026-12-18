@@ -1,0 +1,276 @@
+use std::fs;
+use std::path::PathBuf;
+
+pub const SAVE_SIZE: usize = 512 * 1024; // 512KB FLASH/EEPROM
+
+#[derive(Debug, Clone)]
+pub struct Gamecard {
+    pub rom: Vec<u8>,
+    pub save_path: Option<PathBuf>,
+    pub save_data: Vec<u8>,
+    pub save_dirty: bool,
+
+    // AUXSPICNT (0x040001A0) & AUXSPIDATA (0x040001A2)
+    pub auxspicnt: u16,
+    pub auxspidata: u8,
+
+    // ROMCTRL (0x040001A4) & Command (0x040001A8..0x040001AF)
+    pub romctrl: u32,
+    pub cmd: [u8; 8],
+
+    // Active ROM read transfer
+    pub data_buf: Vec<u32>,
+    pub data_pos: usize,
+    pub transfer_active: bool,
+    pub transfer_irq_pending: bool,
+
+    // AUXSPI Flash/EEPROM state machine
+    pub spi_cmd: u8,
+    pub spi_pos: u32,
+    pub spi_addr: u32,
+    pub spi_write_enable: bool,
+}
+
+impl Gamecard {
+    pub fn new(rom: Vec<u8>, save_path: Option<PathBuf>) -> Self {
+        let mut save_data = vec![0xFFu8; SAVE_SIZE];
+        if let Some(ref p) = save_path {
+            if let Ok(bytes) = fs::read(p) {
+                let len = bytes.len().min(SAVE_SIZE);
+                save_data[..len].copy_from_slice(&bytes[..len]);
+            }
+        }
+        Self {
+            rom,
+            save_path,
+            save_data,
+            save_dirty: false,
+            auxspicnt: 0,
+            auxspidata: 0,
+            romctrl: 0,
+            cmd: [0; 8],
+            data_buf: Vec::new(),
+            data_pos: 0,
+            transfer_active: false,
+            transfer_irq_pending: false,
+            spi_cmd: 0,
+            spi_pos: 0,
+            spi_addr: 0,
+            spi_write_enable: false,
+        }
+    }
+
+    pub fn flush_save(&mut self) {
+        if self.save_dirty {
+            if let Some(ref p) = self.save_path {
+                let _ = fs::write(p, &self.save_data);
+            }
+            self.save_dirty = false;
+        }
+    }
+
+    pub fn read_auxspicnt(&self) -> u16 {
+        self.auxspicnt & !(1 << 7) // never busy
+    }
+
+    pub fn write_auxspicnt(&mut self, val: u16) {
+        let prev_hold = (self.auxspicnt & (1 << 6)) != 0;
+        let new_hold = (val & (1 << 6)) != 0;
+        self.auxspicnt = val & 0xE07F;
+        if prev_hold && !new_hold {
+            self.spi_cmd = 0;
+            self.spi_pos = 0;
+            self.flush_save();
+        }
+    }
+
+    pub fn read_auxspidata(&self) -> u8 {
+        self.auxspidata
+    }
+
+    pub fn write_auxspidata(&mut self, val: u8) {
+        let hold = (self.auxspicnt & (1 << 6)) != 0;
+        if self.spi_pos == 0 {
+            self.spi_cmd = val;
+            self.spi_addr = 0;
+            self.auxspidata = 0;
+            match val {
+                0x06 => self.spi_write_enable = true,
+                0x04 => self.spi_write_enable = false,
+                _ => {}
+            }
+            self.spi_pos = 1;
+        } else {
+            match self.spi_cmd {
+                0x05 => {
+                    // RDSR
+                    self.auxspidata = if self.spi_write_enable { 0x02 } else { 0x00 };
+                }
+                0x9F => {
+                    // RDID (JEDEC ID: 512KB ST M45PE40 / Macronix)
+                    self.auxspidata = match self.spi_pos {
+                        1 => 0x20,
+                        2 => 0x40,
+                        3 => 0x13,
+                        _ => 0x00,
+                    };
+                }
+                0x03 => {
+                    // READ (3-byte address)
+                    if self.spi_pos <= 3 {
+                        self.spi_addr = (self.spi_addr << 8) | (val as u32);
+                        self.auxspidata = 0;
+                    } else {
+                        let idx = (self.spi_addr as usize) % self.save_data.len();
+                        self.auxspidata = self.save_data[idx];
+                        self.spi_addr = self.spi_addr.wrapping_add(1);
+                    }
+                }
+                0x02 | 0x0A => {
+                    // PAGE PROGRAM / PAGE WRITE (3-byte address)
+                    if self.spi_pos <= 3 {
+                        self.spi_addr = (self.spi_addr << 8) | (val as u32);
+                        self.auxspidata = 0;
+                    } else if self.spi_write_enable {
+                        let idx = (self.spi_addr as usize) % self.save_data.len();
+                        self.save_data[idx] = val;
+                        self.save_dirty = true;
+                        // Page wrap at 256 bytes
+                        self.spi_addr = (self.spi_addr & !0xFF) | ((self.spi_addr + 1) & 0xFF);
+                    }
+                }
+                _ => {
+                    self.auxspidata = 0;
+                }
+            }
+            self.spi_pos += 1;
+        }
+
+        if !hold {
+            self.spi_cmd = 0;
+            self.spi_pos = 0;
+            self.flush_save();
+        }
+    }
+
+    pub fn read_romctrl(&self) -> u32 {
+        let mut v = self.romctrl & !((1 << 31) | (1 << 23));
+        if self.transfer_active {
+            v |= 1 << 31; // busy
+            if self.data_pos < self.data_buf.len() {
+                v |= 1 << 23; // data ready
+            }
+        }
+        v
+    }
+
+    pub fn write_cmd_byte(&mut self, idx: usize, val: u8) {
+        if idx < 8 {
+            self.cmd[idx] = val;
+        }
+    }
+
+    pub fn read_cmd_byte(&self, idx: usize) -> u8 {
+        if idx < 8 { self.cmd[idx] } else { 0 }
+    }
+
+    /// Writes ROMCTRL. Returns `(dma_ready, transfer_irq)`.
+    pub fn write_romctrl(&mut self, val: u32) -> (bool, bool) {
+        self.romctrl = val;
+        if (val & (1 << 31)) == 0 {
+            return (false, false);
+        }
+
+        let block_size_code = (val >> 24) & 7;
+        let transfer_bytes: usize = match block_size_code {
+            0 => 0,
+            1..=6 => 0x100 << block_size_code,
+            7 => 4,
+            _ => 0,
+        };
+        let word_count = transfer_bytes / 4;
+
+        self.data_buf.clear();
+        self.data_pos = 0;
+
+        let chip_id: u32 = 0x0000_7FC2; // 128MB Macronix chip ID
+        match self.cmd[0] {
+            0x00 => {
+                // Read header
+                self.fill_from_rom(0, word_count);
+            }
+            0x90 | 0xB8 => {
+                // Get Chip ID
+                for _ in 0..word_count {
+                    self.data_buf.push(chip_id);
+                }
+            }
+            0xB7 => {
+                // Encrypted/Main ROM data read
+                let mut addr = ((self.cmd[1] as u32) << 24)
+                    | ((self.cmd[2] as u32) << 16)
+                    | ((self.cmd[3] as u32) << 8)
+                    | (self.cmd[4] as u32);
+                if addr < 0x8000 {
+                    addr = 0x8000 | (addr & 0x1FF);
+                }
+                self.fill_from_rom(addr as usize, word_count);
+            }
+            0x9F => {
+                // Dummy read (0xFF)
+                for _ in 0..word_count {
+                    self.data_buf.push(0xFFFF_FFFF);
+                }
+            }
+            0x3C => {
+                // Activate KEY1 / nop
+                for _ in 0..word_count {
+                    self.data_buf.push(0xFFFF_FFFF);
+                }
+            }
+            _ => {
+                for _ in 0..word_count {
+                    self.data_buf.push(0xFFFF_FFFF);
+                }
+            }
+        }
+
+        if word_count == 0 {
+            self.transfer_active = false;
+            let irq = (self.auxspicnt & (1 << 14)) != 0;
+            (false, irq)
+        } else {
+            self.transfer_active = true;
+            (true, false)
+        }
+    }
+
+    fn fill_from_rom(&mut self, offset: usize, word_count: usize) {
+        self.data_buf.reserve(word_count);
+        for i in 0..word_count {
+            let pos = offset + i * 4;
+            let w = if pos + 4 <= self.rom.len() {
+                u32::from_le_bytes(self.rom[pos..pos + 4].try_into().unwrap())
+            } else {
+                0xFFFF_FFFF
+            };
+            self.data_buf.push(w);
+        }
+    }
+
+    /// Reads one 32-bit word from `0x04100010`. Returns `(word, transfer_complete_irq)`.
+    pub fn read_data(&mut self) -> (u32, bool) {
+        if !self.transfer_active || self.data_pos >= self.data_buf.len() {
+            return (0xFFFF_FFFF, false);
+        }
+        let w = self.data_buf[self.data_pos];
+        self.data_pos += 1;
+        if self.data_pos >= self.data_buf.len() {
+            self.transfer_active = false;
+            let irq = (self.auxspicnt & (1 << 14)) != 0;
+            (w, irq)
+        } else {
+            (w, false)
+        }
+    }
+}

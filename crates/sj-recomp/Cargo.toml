@@ -1,0 +1,7 @@
+[package]
+name = "sj-recomp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sj-nds = { path = "../sj-nds" }

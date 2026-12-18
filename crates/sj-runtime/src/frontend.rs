@@ -1,0 +1,547 @@
+//! Native GUI (winit + softbuffer + cpal) and Headless Runner Frontend for Strange Journey.
+
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::BufWriter;
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Window, WindowId};
+
+use crate::cpu::RecompFn;
+use crate::scheduler::NativeSystem;
+
+/// NDS KEYINPUT (active-low bits 0..9) + EXTKEYIN (active-low bits 0..1 = X/Y)
+pub const KEY_A: u16 = 1 << 0;
+pub const KEY_B: u16 = 1 << 1;
+pub const KEY_SELECT: u16 = 1 << 2;
+pub const KEY_START: u16 = 1 << 3;
+pub const KEY_RIGHT: u16 = 1 << 4;
+pub const KEY_LEFT: u16 = 1 << 5;
+pub const KEY_UP: u16 = 1 << 6;
+pub const KEY_DOWN: u16 = 1 << 7;
+pub const KEY_R: u16 = 1 << 8;
+pub const KEY_L: u16 = 1 << 9;
+
+pub const EXT_X: u16 = 1 << 0;
+pub const EXT_Y: u16 = 1 << 1;
+
+#[derive(Clone, Debug)]
+pub struct RunConfig {
+    pub rom_path: PathBuf,
+    pub headless: bool,
+    pub frames: u64,
+    pub screenshot_dir: Option<PathBuf>,
+    pub input_script: Option<String>,
+    pub scale: u32,
+}
+
+#[derive(Clone, Debug)]
+struct ScriptEvent {
+    frame: u64,
+    duration: u64,
+    key_mask: u16,
+    ext_mask: u16,
+    touch: Option<(u8, u8)>,
+}
+
+fn parse_input_script(script: &str) -> Vec<ScriptEvent> {
+    let mut events = Vec::new();
+    for entry in script.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((frame_str, action_str)) = entry.split_once(':') else {
+            continue;
+        };
+        let Ok(frame) = frame_str.trim().parse::<u64>() else {
+            continue;
+        };
+        let action = action_str.trim().to_uppercase();
+        let mut key_mask = 0u16;
+        let mut ext_mask = 0u16;
+        let mut touch = None;
+
+        if action.starts_with("TOUCH(") && action.ends_with(')') {
+            let inner = &action[6..action.len() - 1];
+            if let Some((xs, ys)) = inner.split_once(';') .or_else(|| inner.split_once(' ')) .or_else(|| inner.split_once('/')) {
+                if let (Ok(x), Ok(y)) = (xs.trim().parse::<u8>(), ys.trim().parse::<u8>()) {
+                    touch = Some((x, y));
+                }
+            }
+        } else {
+            for tok in action.split('+') {
+                match tok.trim() {
+                    "A" => key_mask |= KEY_A,
+                    "B" => key_mask |= KEY_B,
+                    "SELECT" => key_mask |= KEY_SELECT,
+                    "START" => key_mask |= KEY_START,
+                    "RIGHT" => key_mask |= KEY_RIGHT,
+                    "LEFT" => key_mask |= KEY_LEFT,
+                    "UP" => key_mask |= KEY_UP,
+                    "DOWN" => key_mask |= KEY_DOWN,
+                    "R" => key_mask |= KEY_R,
+                    "L" => key_mask |= KEY_L,
+                    "X" => ext_mask |= EXT_X,
+                    "Y" => ext_mask |= EXT_Y,
+                    _ => {}
+                }
+            }
+        }
+
+        events.push(ScriptEvent {
+            frame,
+            duration: 10,
+            key_mask,
+            ext_mask,
+            touch,
+        });
+    }
+    events
+}
+
+fn save_dual_screen_png(path: &Path, top: &[u32; 256 * 192], bottom: &[u32; 256 * 192]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    }
+    let file = File::create(path).map_err(|e| format!("create png failed: {e}"))?;
+    let w = BufWriter::new(file);
+    let mut encoder = png::Encoder::new(w, 256, 384);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|e| format!("png header failed: {e}"))?;
+
+    let mut rgba = vec![0u8; 256 * 384 * 4];
+    for (i, &px) in top.iter().enumerate() {
+        let o = i * 4;
+        rgba[o] = ((px >> 16) & 0xFF) as u8;
+        rgba[o + 1] = ((px >> 8) & 0xFF) as u8;
+        rgba[o + 2] = (px & 0xFF) as u8;
+        rgba[o + 3] = 255;
+    }
+    for (i, &px) in bottom.iter().enumerate() {
+        let o = (256 * 192 + i) * 4;
+        rgba[o] = ((px >> 16) & 0xFF) as u8;
+        rgba[o + 1] = ((px >> 8) & 0xFF) as u8;
+        rgba[o + 2] = (px & 0xFF) as u8;
+        rgba[o + 3] = 255;
+    }
+
+    writer
+        .write_image_data(&rgba)
+        .map_err(|e| format!("png write failed: {e}"))?;
+    Ok(())
+}
+
+pub fn run(
+    config: RunConfig,
+    dispatch_arm9: fn(u32, Option<u32>) -> Option<RecompFn>,
+    dispatch_arm7: fn(u32) -> Option<RecompFn>,
+) -> Result<(), String> {
+    let rom_bytes = std::fs::read(&config.rom_path)
+        .map_err(|e| format!("Failed to read ROM {:?}: {e}", config.rom_path))?;
+
+    let mut sys = NativeSystem::new(&rom_bytes, dispatch_arm9, dispatch_arm7)?;
+
+    if config.headless {
+        run_headless(&mut sys, &config)
+    } else {
+        run_gui(sys, config)
+    }
+}
+
+fn run_headless(sys: &mut NativeSystem, config: &RunConfig) -> Result<(), String> {
+    let script = config
+        .input_script
+        .as_deref()
+        .map(parse_input_script)
+        .unwrap_or_default();
+
+    let total_frames = config.frames.max(1);
+    let start = Instant::now();
+
+    for frame in 0..total_frames {
+        let mut key_pressed = 0u16;
+        let mut ext_pressed = 0u16;
+        let mut touch_pt: Option<(u8, u8)> = None;
+
+        for ev in &script {
+            if frame >= ev.frame && frame < ev.frame + ev.duration {
+                key_pressed |= ev.key_mask;
+                ext_pressed |= ev.ext_mask;
+                if ev.touch.is_some() {
+                    touch_pt = ev.touch;
+                }
+            }
+        }
+
+        sys.set_keys(key_pressed, ext_pressed);
+        sys.set_touch(touch_pt);
+        sys.run_frame()?;
+
+        if let Some(dir) = &config.screenshot_dir {
+            if frame % 60 == 0 || frame + 1 == total_frames {
+                let path = dir.join(format!("frame_{frame:05}.png"));
+                let top = sys.framebuffer_top();
+                let bot = sys.framebuffer_bottom();
+                save_dual_screen_png(&path, top, bot)?;
+            }
+        }
+    }
+
+    let elapsed = start.elapsed().as_secs_f64().max(1e-6);
+    let fps = total_frames as f64 / elapsed;
+    let top_non_black = sys.framebuffer_top().iter().filter(|&&p| (p & 0x00FF_FFFF) != 0).count();
+    let bot_non_black = sys.framebuffer_bottom().iter().filter(|&&p| (p & 0x00FF_FFFF) != 0).count();
+
+    println!(
+        "[Headless] {} frames in {:.2}s ({:.1} FPS) | Top non-black: {} | Bottom non-black: {} | IRQs(A9/A7): {}/{} | Audio samples: {}",
+        total_frames,
+        elapsed,
+        fps,
+        top_non_black,
+        bot_non_black,
+        sys.arm9_irq_count(),
+        sys.arm7_irq_count(),
+        sys.audio_samples_generated(),
+    );
+    println!(
+        "  ARM9: PC=0x{:08X} CPSR=0x{:08X} HALT={} IME={} IE=0x{:X} IF=0x{:X} recent={:08X?}",
+        sys.arm9.r[15], sys.arm9.cpsr, sys.arm9.halted, sys.bus.ime9, sys.bus.ie9, sys.bus.if9, sys.arm9.recent_trace()
+    );
+    println!(
+        "  ARM7: PC=0x{:08X} CPSR=0x{:08X} HALT={} IME={} IE=0x{:X} IF=0x{:X} recent={:08X?}",
+        sys.arm7.r[15], sys.arm7.cpsr, sys.arm7.halted, sys.bus.ime7, sys.bus.ie7, sys.bus.if7, sys.arm7.recent_trace()
+    );
+    println!(
+        "  IPC_SYNC: A9->A7=0x{:X} A7->A9=0x{:X} | DISPCNT_A=0x{:08X} DISPCNT_B=0x{:08X} | MB_A=0x{:04X} MB_B=0x{:04X} | CAP=0x{:08X} POW=0x{:04X}",
+        sys.bus.ipc.sync9_out, sys.bus.ipc.sync7_out,
+        sys.bus.ppu.read_io(0, 0), sys.bus.ppu.read_io(1, 0),
+        sys.bus.ppu.read_io(0, 0x6C) & 0xFFFF, sys.bus.ppu.read_io(1, 0x6C) & 0xFFFF,
+        sys.bus.ppu.dispcapcnt, sys.bus.powcnt1
+    );
+    let nz = |v: &[u8]| v.iter().filter(|&&b| b != 0).count();
+    println!(
+        "  VRAM non-zero bytes: A={} B={} C={} D={} Pal={} | VRAMCNT={:02X?}",
+        nz(&sys.bus.vram_a), nz(&sys.bus.vram_b), nz(&sys.bus.vram_c), nz(&sys.bus.vram_d),
+        nz(&sys.bus.palette[..]), sys.bus.vramcnt
+    );
+
+    Ok(())
+}
+
+struct AudioSink {
+    _stream: Option<cpal::Stream>,
+    ring: Arc<Mutex<VecDeque<i16>>>,
+}
+
+impl AudioSink {
+    fn new() -> Self {
+        let ring = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(16384)));
+        let host = cpal::default_host();
+        let stream = host.default_output_device().and_then(|dev| {
+            let config = cpal::StreamConfig {
+                channels: 2,
+                sample_rate: cpal::SampleRate(32768),
+                buffer_size: cpal::BufferSize::Default,
+            };
+            let ring_cb = Arc::clone(&ring);
+            dev.build_output_stream(
+                &config,
+                move |data: &mut [f32], _| {
+                    if let Ok(mut q) = ring_cb.lock() {
+                        for sample in data.iter_mut() {
+                            *sample = q.pop_front().unwrap_or(0) as f32 / 32768.0;
+                        }
+                    } else {
+                        data.fill(0.0);
+                    }
+                },
+                |_err| {},
+                None,
+            )
+            .ok()
+            .and_then(|s| {
+                let _ = s.play();
+                Some(s)
+            })
+        });
+
+        Self {
+            _stream: stream,
+            ring,
+        }
+    }
+
+    fn push_samples(&self, samples: &[i16]) {
+        if let Ok(mut q) = self.ring.lock() {
+            for &s in samples {
+                if q.len() >= 16384 {
+                    q.pop_front();
+                }
+                q.push_back(s);
+            }
+        }
+    }
+}
+
+struct GuiApp {
+    sys: NativeSystem,
+    config: RunConfig,
+    window: Option<Arc<Window>>,
+    surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    audio: AudioSink,
+    side_by_side: bool,
+    keys: u16,
+    ext_keys: u16,
+    mouse_down: bool,
+    mouse_pos: (f64, f64),
+    touch: Option<(u8, u8)>,
+    frame_count: u64,
+    last_frame: Instant,
+    audio_scratch: Vec<i16>,
+}
+
+impl GuiApp {
+    fn logical_dims(&self) -> (u32, u32) {
+        let s = self.config.scale.max(1);
+        if self.side_by_side {
+            (512 * s, 192 * s)
+        } else {
+            (256 * s, 384 * s)
+        }
+    }
+
+    fn update_touch_from_mouse(&mut self) {
+        if !self.mouse_down {
+            self.touch = None;
+            return;
+        }
+        let Some(win) = &self.window else {
+            return;
+        };
+        let size = win.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let nx = self.mouse_pos.0 / size.width as f64;
+        let ny = self.mouse_pos.1 / size.height as f64;
+
+        if self.side_by_side {
+            if (0.5..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny) {
+                let tx = (((nx - 0.5) * 2.0) * 255.0).clamp(0.0, 255.0) as u8;
+                let ty = (ny * 191.0).clamp(0.0, 191.0) as u8;
+                self.touch = Some((tx, ty));
+            } else {
+                self.touch = None;
+            }
+        } else if (0.0..=1.0).contains(&nx) && (0.5..=1.0).contains(&ny) {
+            let tx = (nx * 255.0).clamp(0.0, 255.0) as u8;
+            let ty = (((ny - 0.5) * 2.0) * 191.0).clamp(0.0, 191.0) as u8;
+            self.touch = Some((tx, ty));
+        } else {
+            self.touch = None;
+        }
+    }
+
+    fn present(&mut self) {
+        let (Some(win), Some(surface)) = (&self.window, &mut self.surface) else {
+            return;
+        };
+        let size = win.inner_size();
+        let w = size.width;
+        let h = size.height;
+        if w == 0 || h == 0 {
+            return;
+        }
+        let _ = surface.resize(
+            NonZeroU32::new(w).unwrap(),
+            NonZeroU32::new(h).unwrap(),
+        );
+        let Ok(mut buf) = surface.buffer_mut() else {
+            return;
+        };
+
+        let top = self.sys.framebuffer_top();
+        let bot = self.sys.framebuffer_bottom();
+
+        if self.side_by_side {
+            let half_w = w / 2;
+            for y in 0..h {
+                let sy = ((y as usize) * 192 / (h as usize)).min(191);
+                for x in 0..w {
+                    let px = if x < half_w {
+                        let sx = ((x as usize) * 256 / (half_w.max(1) as usize)).min(255);
+                        top[sy * 256 + sx]
+                    } else {
+                        let sx = (((x - half_w) as usize) * 256 / ((w - half_w).max(1) as usize)).min(255);
+                        bot[sy * 256 + sx]
+                    };
+                    buf[(y * w + x) as usize] = px & 0x00FF_FFFF;
+                }
+            }
+        } else {
+            let half_h = h / 2;
+            for y in 0..h {
+                for x in 0..w {
+                    let sx = ((x as usize) * 256 / (w as usize)).min(255);
+                    let px = if y < half_h {
+                        let sy = ((y as usize) * 192 / (half_h.max(1) as usize)).min(191);
+                        top[sy * 256 + sx]
+                    } else {
+                        let sy = (((y - half_h) as usize) * 192 / ((h - half_h).max(1) as usize)).min(191);
+                        bot[sy * 256 + sx]
+                    };
+                    buf[(y * w + x) as usize] = px & 0x00FF_FFFF;
+                }
+            }
+        }
+
+        let _ = buf.present();
+    }
+}
+
+impl ApplicationHandler for GuiApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let (w, h) = self.logical_dims();
+        let attrs = Window::default_attributes()
+            .with_title("Shin Megami Tensei: Strange Journey (Native Recomp)")
+            .with_inner_size(LogicalSize::new(w, h));
+        if let Ok(win) = event_loop.create_window(attrs) {
+            let win = Arc::new(win);
+            if let Ok(ctx) = softbuffer::Context::new(Arc::clone(&win)) {
+                if let Ok(surface) = softbuffer::Surface::new(&ctx, Arc::clone(&win)) {
+                    self.surface = Some(surface);
+                }
+            }
+            self.window = Some(win);
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::KeyboardInput { event, .. } => {
+                let pressed = event.state == ElementState::Pressed;
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if pressed && code == KeyCode::Tab {
+                        self.side_by_side = !self.side_by_side;
+                        if let Some(win) = &self.window {
+                            let (w, h) = self.logical_dims();
+                            let _ = win.request_inner_size(LogicalSize::new(w, h));
+                        }
+                    } else if pressed && code == KeyCode::F12 {
+                        let dir = self
+                            .config
+                            .screenshot_dir
+                            .clone()
+                            .unwrap_or_else(|| PathBuf::from("screenshots"));
+                        let path = dir.join(format!("screenshot_{:06}.png", self.frame_count));
+                        let _ = save_dual_screen_png(&path, self.sys.framebuffer_top(), self.sys.framebuffer_bottom());
+                    } else {
+                        let (km, em) = match code {
+                            KeyCode::ArrowUp => (KEY_UP, 0),
+                            KeyCode::ArrowDown => (KEY_DOWN, 0),
+                            KeyCode::ArrowLeft => (KEY_LEFT, 0),
+                            KeyCode::ArrowRight => (KEY_RIGHT, 0),
+                            KeyCode::KeyZ => (KEY_A, 0),
+                            KeyCode::KeyX => (KEY_B, 0),
+                            KeyCode::KeyA => (0, EXT_X),
+                            KeyCode::KeyS => (0, EXT_Y),
+                            KeyCode::KeyQ => (KEY_L, 0),
+                            KeyCode::KeyW => (KEY_R, 0),
+                            KeyCode::Enter => (KEY_START, 0),
+                            KeyCode::ShiftRight => (KEY_SELECT, 0),
+                            _ => (0, 0),
+                        };
+                        if pressed {
+                            self.keys |= km;
+                            self.ext_keys |= em;
+                        } else {
+                            self.keys &= !km;
+                            self.ext_keys &= !em;
+                        }
+                    }
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.mouse_pos = (position.x, position.y);
+                self.update_touch_from_mouse();
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.mouse_down = state == ElementState::Pressed;
+                self.update_touch_from_mouse();
+            }
+            WindowEvent::RedrawRequested => {
+                self.present();
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let frame_dur = Duration::from_nanos(16_688_154); // ~59.9227 Hz NDS refresh
+        let now = Instant::now();
+        if now.duration_since(self.last_frame) >= frame_dur {
+            self.last_frame = now;
+            self.sys.set_keys(self.keys, self.ext_keys);
+            self.sys.set_touch(self.touch);
+            if let Err(e) = self.sys.run_frame() {
+                eprintln!("Frame error: {}", e);
+                event_loop.exit();
+                return;
+            }
+            self.frame_count += 1;
+
+            self.audio_scratch.clear();
+            self.sys.drain_audio_samples(&mut self.audio_scratch);
+            if !self.audio_scratch.is_empty() {
+                self.audio.push_samples(&self.audio_scratch);
+            }
+
+            if let Some(win) = &self.window {
+                win.request_redraw();
+            }
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.last_frame + frame_dur));
+    }
+}
+
+fn run_gui(sys: NativeSystem, config: RunConfig) -> Result<(), String> {
+    let event_loop = EventLoop::new().map_err(|e| format!("winit EventLoop failed: {e}"))?;
+    let mut app = GuiApp {
+        sys,
+        config,
+        window: None,
+        surface: None,
+        audio: AudioSink::new(),
+        side_by_side: false,
+        keys: 0,
+        ext_keys: 0,
+        mouse_down: false,
+        mouse_pos: (0.0, 0.0),
+        touch: None,
+        frame_count: 0,
+        last_frame: Instant::now(),
+        audio_scratch: Vec::with_capacity(2048),
+    };
+    event_loop
+        .run_app(&mut app)
+        .map_err(|e| format!("winit run_app failed: {e}"))
+}

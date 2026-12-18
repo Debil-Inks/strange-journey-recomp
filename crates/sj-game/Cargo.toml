@@ -1,0 +1,12 @@
+[package]
+name = "sj-game"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "strange-journey"
+path = "src/main.rs"
+
+[dependencies]
+sj-nds = { path = "../sj-nds" }
+sj-runtime = { path = "../sj-runtime" }
