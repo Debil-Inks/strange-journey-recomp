@@ -241,16 +241,22 @@ pub fn handle_swi(cpu: &mut Cpu, bus: &mut Bus, num: u8) {
             cpu.r[0] = ((s * 32767.0).round() as i32) as u32;
         }
         0x1B => {
-            // GetPitchTable(r0 = idx) -> r0 (ARM7)
-            let idx = (cpu.r[0] & 0x2FF) as f64;
-            let p = (2.0f64.powf(idx / 768.0) * 65536.0).round() as u32;
+            // GetPitchTable(r0 = idx 0..=767) -> r0 (ARM7)
+            let idx = (cpu.r[0] as usize).min(767) as f64;
+            let p = ((2.0f64.powf(idx / 768.0) - 1.0) * 65536.0).round() as u32;
             cpu.r[0] = p.min(0xFFFF);
         }
         0x1C => {
-            // GetVolumeTable(r0 = idx) -> r0 (ARM7)
-            let idx = cpu.r[0].min(723) as f64;
-            let v = (10.0f64.powf((idx - 723.0) / 200.0) * 127.0).round() as u32;
-            cpu.r[0] = v.min(127);
+            // GetVolumeTable(r0 = idx 0..=723) -> r0 (ARM7)
+            let idx = cpu.r[0];
+            cpu.r[0] = if idx == 0 {
+                0
+            } else if idx >= 723 {
+                127
+            } else {
+                let v = (10.0f64.powf((idx as f64 - 723.0) / 200.0) * 127.0).round() as u32;
+                v.min(127)
+            };
         }
         _ => {}
     }

@@ -431,6 +431,7 @@ impl Emulator {
                 ));
             };
 
+            let prev_cycles = cpu.cycles;
             let action = func(cpu, &mut self.bus, pc);
             if is_arm9 {
                 self.bus.dtcm_base = cpu.dtcm_base;
@@ -441,6 +442,18 @@ impl Emulator {
             }
             match action {
                 DispatchAction::Jump(next_pc) => {
+                    if next_pc == pc && cpu.cycles == prev_cycles {
+                        return Err(format!(
+                            "Stuck/uncompiled mid-function {} PC 0x{:08X} (frame={}, vcount={}, ov9={:?}, lr=0x{:08X}, recent={:08X?})",
+                            if is_arm9 { "ARM9" } else { "ARM7" },
+                            pc,
+                            self.frame_count,
+                            self.bus.vcount,
+                            self.bus.active_ov9,
+                            cpu.r[14],
+                            cpu.recent_trace()
+                        ));
+                    }
                     cpu.r[15] = next_pc;
                 }
                 DispatchAction::Yield(next_pc) => {
@@ -449,10 +462,14 @@ impl Emulator {
                 }
                 DispatchAction::Uncompiled(bad_pc) => {
                     return Err(format!(
-                        "Uncompiled {} target 0x{:08X} from 0x{:08X}",
+                        "Uncompiled {} target 0x{:08X} from 0x{:08X} (frame={}, ov9={:?}, lr=0x{:08X}, recent={:08X?})",
                         if is_arm9 { "ARM9" } else { "ARM7" },
                         bad_pc,
-                        pc
+                        pc,
+                        self.frame_count,
+                        self.bus.active_ov9,
+                        cpu.r[14],
+                        cpu.recent_trace()
                     ));
                 }
             }

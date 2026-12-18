@@ -286,26 +286,7 @@ fn discover_cpu_regions(regions: &mut [CodeRegion], initial_seeds: &[(u32, bool)
     // Pass 1: Recursive traversal from authoritative ARM/entry/veneer seeds
     run_worklist(regions, &mut visited, &mut func_starts, &mut worklist);
 
-    // Pass 1b: Gap-only Thumb prologue discovery (PUSH {..., lr} -> 0xB5xx, 4-byte aligned, unvisited)
-    for ridx in 0..regions.len() {
-        let base = regions[ridx].base_addr;
-        let len = regions[ridx].data.len();
-        let mut toff = 0usize;
-        while toff + 2 <= len {
-            if visited[ridx][toff] == VIS_NONE && visited[ridx][toff + 1] == VIS_NONE {
-                let h = u16::from_le_bytes([regions[ridx].data[toff], regions[ridx].data[toff + 1]]);
-                if (h & 0xFF00) == 0xB500 && (h & 0x00FF) != 0 {
-                    let addr = base + toff as u32;
-                    func_starts[ridx].insert(addr);
-                    worklist.push_back((ridx, addr, true));
-                }
-            }
-            toff += 4;
-        }
-    }
-    run_worklist(regions, &mut visited, &mut func_starts, &mut worklist);
-
-    // Pass 2: Linear sweep of executable gaps within discovered code bounds
+    // Pass 2: Linear sweep of executable ARM32 gaps within discovered code bounds
     for ridx in 0..regions.len() {
         let len = regions[ridx].data.len();
         let base = regions[ridx].base_addr;
@@ -340,6 +321,32 @@ fn discover_cpu_regions(regions: &mut [CodeRegion], initial_seeds: &[(u32, bool)
             off += 4;
         }
     }
+
+    // Pass 3: Gap-only Thumb prologue discovery (PUSH {..., lr} -> 0xB5xx, 4-byte aligned,
+    // strictly unvisited, and NEVER matching an unconditional ARM32 word 0xExxx_B5xx)
+    for ridx in 0..regions.len() {
+        let base = regions[ridx].base_addr;
+        let len = regions[ridx].data.len();
+        let mut toff = 0usize;
+        while toff + 4 <= len {
+            if visited[ridx][toff] == VIS_NONE
+                && visited[ridx][toff + 1] == VIS_NONE
+                && visited[ridx][toff + 2] == VIS_NONE
+                && visited[ridx][toff + 3] == VIS_NONE
+            {
+                let w = u32::from_le_bytes(regions[ridx].data[toff..toff + 4].try_into().unwrap());
+                let h = w as u16;
+                let cond = (w >> 28) & 0xF;
+                if (h & 0xFF00) == 0xB500 && (h & 0x00FF) != 0 && cond != 0xE {
+                    let addr = base + toff as u32;
+                    func_starts[ridx].insert(addr);
+                    worklist.push_back((ridx, addr, true));
+                }
+            }
+            toff += 4;
+        }
+    }
+    run_worklist(regions, &mut visited, &mut func_starts, &mut worklist);
 
     // Build non-overlapping FunctionInfo list for each region
     for ridx in 0..regions.len() {

@@ -422,6 +422,8 @@ impl Spu {
             let mut right_acc: i64 = 0;
 
             if master_enable {
+                let mute_ch1 = (self.soundcnt & (1 << 12)) != 0;
+                let mute_ch3 = (self.soundcnt & (1 << 13)) != 0;
                 for ch_idx in 0..16 {
                     let ch = &mut self.channels[ch_idx];
                     if !ch.active || !ch.enabled() {
@@ -429,16 +431,28 @@ impl Spu {
                     }
                     let period = (0x10000u32).saturating_sub(ch.tmr as u32).max(1);
                     ch.timer_acc += TIMER_TICKS_PER_SAMPLE;
+                    let mut step_sum: i64 = 0;
+                    let mut step_cnt: i64 = 0;
                     while ch.timer_acc >= period {
                         ch.timer_acc -= period;
                         ch.step_sample(ch_idx, &read_mem);
+                        step_sum += ch.current_sample as i64;
+                        step_cnt += 1;
                         if !ch.active {
                             break;
                         }
                     }
 
-                    // Mix channel into stereo accumulator
-                    let s = ch.current_sample as i64;
+                    if (ch_idx == 1 && mute_ch1) || (ch_idx == 3 && mute_ch3) {
+                        continue;
+                    }
+
+                    // Box-filter average when stepping multiple times per output sample
+                    let s = if step_cnt > 0 {
+                        step_sum / step_cnt
+                    } else {
+                        ch.current_sample as i64
+                    };
                     let vol = ch.volume() as i64;
                     let shift = ch.vol_shift();
                     let scaled = (s * vol) >> (7 + shift);

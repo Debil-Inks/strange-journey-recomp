@@ -74,10 +74,13 @@ impl Gamecard {
     }
 
     pub fn write_auxspicnt(&mut self, val: u16) {
-        let prev_hold = (self.auxspicnt & (1 << 6)) != 0;
-        let new_hold = (val & (1 << 6)) != 0;
+        let was_spi = (self.auxspicnt & 0xA000) == 0xA000;
+        let now_spi = (val & 0xA000) == 0xA000;
         self.auxspicnt = val & 0xE07F;
-        if prev_hold && !new_hold {
+        // On NDS hardware, clearing bit 6 (HOLD) only releases CS AFTER the next
+        // AUXSPIDATA transfer finishes (handled in write_auxspidata). Only reset
+        // immediately if SPI mode or slot enable is turned off.
+        if was_spi && !now_spi {
             if self.spi_cmd == 0x02 || self.spi_cmd == 0x0A {
                 self.spi_write_enable = false;
             }

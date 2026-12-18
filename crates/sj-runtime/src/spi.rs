@@ -121,10 +121,12 @@ impl SpiBus {
     }
 
     pub fn write_cnt(&mut self, val: u16) {
-        let prev_hold = (self.spicnt & (1 << 11)) != 0;
-        let new_hold = (val & (1 << 11)) != 0;
+        let was_en = (self.spicnt & (1 << 15)) != 0;
+        let now_en = (val & (1 << 15)) != 0;
         self.spicnt = val & 0xCF03;
-        if prev_hold && !new_hold {
+        // On NDS hardware, clearing bit 11 (HOLD) releases CS after the next SPIDATA
+        // transfer completes (already handled in write_data). Only reset if disabled.
+        if was_en && !now_en {
             self.fw_pos = 0;
             self.pmic_pos = 0;
         }

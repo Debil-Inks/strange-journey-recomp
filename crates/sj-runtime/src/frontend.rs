@@ -242,9 +242,32 @@ fn run_headless(sys: &mut NativeSystem, config: &RunConfig) -> Result<(), String
     Ok(())
 }
 
+struct AudioRing {
+    q: VecDeque<f32>,
+    last_l: f32,
+    last_r: f32,
+}
+
+impl AudioRing {
+    fn pop_stereo(&mut self) -> (f32, f32) {
+        if self.q.len() >= 2 {
+            let l = self.q.pop_front().unwrap();
+            let r = self.q.pop_front().unwrap();
+            self.last_l = l;
+            self.last_r = r;
+            (l, r)
+        } else {
+            // Soft exponential decay on underrun instead of popping to 0.0
+            self.last_l *= 0.992;
+            self.last_r *= 0.992;
+            (self.last_l, self.last_r)
+        }
+    }
+}
+
 struct AudioSink {
     _stream: Option<cpal::Stream>,
-    ring: Arc<Mutex<VecDeque<f32>>>,
+    ring: Arc<Mutex<AudioRing>>,
     out_rate: u32,
     resample_pos: f64,
     prev_l: f32,
@@ -253,7 +276,11 @@ struct AudioSink {
 
 impl AudioSink {
     fn new() -> Self {
-        let ring = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(16384)));
+        let ring = Arc::new(Mutex::new(AudioRing {
+            q: VecDeque::with_capacity(32768),
+            last_l: 0.0,
+            last_r: 0.0,
+        }));
         let host = cpal::default_host();
         let mut out_rate = 48000u32;
 
@@ -273,10 +300,9 @@ impl AudioSink {
                         cpal::SampleFormat::F32 => dev.build_output_stream(
                             &config,
                             move |data: &mut [f32], _| {
-                                if let Ok(mut q) = ring_cb.lock() {
+                                if let Ok(mut ar) = ring_cb.lock() {
                                     for frame in data.chunks_mut(channels.max(1)) {
-                                        let l = q.pop_front().unwrap_or(0.0);
-                                        let r = q.pop_front().unwrap_or(0.0);
+                                        let (l, r) = ar.pop_stereo();
                                         for (ci, s) in frame.iter_mut().enumerate() {
                                             *s = if ci == 0 { l } else if ci == 1 { r } else { (l + r) * 0.5 };
                                         }
@@ -291,10 +317,11 @@ impl AudioSink {
                         cpal::SampleFormat::I16 => dev.build_output_stream(
                             &config,
                             move |data: &mut [i16], _| {
-                                if let Ok(mut q) = ring_cb.lock() {
+                                if let Ok(mut ar) = ring_cb.lock() {
                                     for frame in data.chunks_mut(channels.max(1)) {
-                                        let l = (q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0) * 32767.0) as i16;
-                                        let r = (q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0) * 32767.0) as i16;
+                                        let (lf, rf) = ar.pop_stereo();
+                                        let l = (lf.clamp(-1.0, 1.0) * 32767.0) as i16;
+                                        let r = (rf.clamp(-1.0, 1.0) * 32767.0) as i16;
                                         for (ci, s) in frame.iter_mut().enumerate() {
                                             *s = if ci == 0 { l } else if ci == 1 { r } else { ((l as i32 + r as i32) / 2) as i16 };
                                         }
@@ -309,10 +336,11 @@ impl AudioSink {
                         cpal::SampleFormat::U16 => dev.build_output_stream(
                             &config,
                             move |data: &mut [u16], _| {
-                                if let Ok(mut q) = ring_cb.lock() {
+                                if let Ok(mut ar) = ring_cb.lock() {
                                     for frame in data.chunks_mut(channels.max(1)) {
-                                        let l = ((q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16;
-                                        let r = ((q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16;
+                                        let (lf, rf) = ar.pop_stereo();
+                                        let l = ((lf.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16;
+                                        let r = ((rf.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16;
                                         for (ci, s) in frame.iter_mut().enumerate() {
                                             *s = if ci == 0 { l } else if ci == 1 { r } else { ((l as u32 + r as u32) / 2) as u16 };
                                         }
@@ -364,24 +392,29 @@ impl AudioSink {
 
     fn push_samples(&mut self, samples: &[i16]) {
         const NDS_RATE: f64 = 32728.5;
-        let step = NDS_RATE / (self.out_rate.max(1) as f64);
+        const TARGET_FRAMES: f64 = 3072.0; // ~64ms at 48 kHz
+        let base_step = NDS_RATE / (self.out_rate.max(1) as f64);
         let frames = samples.len() / 2;
         if frames == 0 {
             return;
         }
-        if let Ok(mut q) = self.ring.lock() {
-            // Keep max latency bounded (~4096 stereo frames = 8192 floats)
-            while q.len() > 8192 {
-                q.pop_front();
-                q.pop_front();
+        if let Ok(mut ar) = self.ring.lock() {
+            let cur_frames = (ar.q.len() / 2) as f64;
+            // Adaptive rate control keeps ring near TARGET_FRAMES with zero drops/underruns
+            let drift = ((cur_frames - TARGET_FRAMES) / TARGET_FRAMES) * 0.015;
+            let step = base_step * (1.0 + drift.clamp(-0.02, 0.02));
+            // Only drop if catastrophically backed up (> 12288 stereo frames = 24576 floats)
+            while ar.q.len() > 24576 {
+                ar.q.pop_front();
+                ar.q.pop_front();
             }
             for i in 0..frames {
                 let l = samples[i * 2] as f32 / 32768.0;
                 let r = samples[i * 2 + 1] as f32 / 32768.0;
                 while self.resample_pos < 1.0 {
                     let t = self.resample_pos as f32;
-                    q.push_back(self.prev_l + (l - self.prev_l) * t);
-                    q.push_back(self.prev_r + (r - self.prev_r) * t);
+                    ar.q.push_back(self.prev_l + (l - self.prev_l) * t);
+                    ar.q.push_back(self.prev_r + (r - self.prev_r) * t);
                     self.resample_pos += step;
                 }
                 self.resample_pos -= 1.0;
@@ -624,7 +657,13 @@ impl ApplicationHandler for GuiApp {
                 win.request_redraw();
             }
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(self.last_frame + frame_dur));
+        let next_frame = self.last_frame + frame_dur;
+        let now2 = Instant::now();
+        if next_frame <= now2 || next_frame.duration_since(now2) < Duration::from_millis(2) {
+            event_loop.set_control_flow(ControlFlow::Poll);
+        } else {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next_frame - Duration::from_millis(1)));
+        }
     }
 }
 

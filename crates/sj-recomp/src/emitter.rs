@@ -204,7 +204,7 @@ pub fn emit_function(out: &mut String, region: &CodeRegion, func: &FunctionInfo,
         }
     }
 
-    writeln!(out, "            _ => return DispatchAction::Jump(pc),").unwrap();
+    writeln!(out, "            _ => return DispatchAction::Uncompiled(pc),").unwrap();
     writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
     writeln!(out, "}}\n").unwrap();
