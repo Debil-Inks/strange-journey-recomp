@@ -149,8 +149,9 @@ pub fn run(
 ) -> Result<(), String> {
     let rom_bytes = std::fs::read(&config.rom_path)
         .map_err(|e| format!("Failed to read ROM {:?}: {e}", config.rom_path))?;
-
-    let mut sys = NativeSystem::new(&rom_bytes, dispatch_arm9, dispatch_arm7)?;
+    let save_path = config.rom_path.with_extension("sav");
+    let rom = sj_nds::NdsRom::from_bytes(rom_bytes)?;
+    let mut sys = NativeSystem::from_rom(&rom, Some(save_path), dispatch_arm9, dispatch_arm7);
 
     if config.headless {
         run_headless(&mut sys, &config)

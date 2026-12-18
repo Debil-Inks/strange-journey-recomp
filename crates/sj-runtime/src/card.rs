@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-pub const SAVE_SIZE: usize = 512 * 1024; // 512KB FLASH/EEPROM
+pub const SAVE_SIZE: usize = 64 * 1024; // 64KB (512Kbit) EEPROM (ST M95512)
 
 #[derive(Debug, Clone)]
 pub struct Gamecard {
@@ -78,6 +78,9 @@ impl Gamecard {
         let new_hold = (val & (1 << 6)) != 0;
         self.auxspicnt = val & 0xE07F;
         if prev_hold && !new_hold {
+            if self.spi_cmd == 0x02 || self.spi_cmd == 0x0A {
+                self.spi_write_enable = false;
+            }
             self.spi_cmd = 0;
             self.spi_pos = 0;
             self.flush_save();
@@ -94,9 +97,12 @@ impl Gamecard {
             self.spi_cmd = val;
             self.spi_addr = 0;
             self.auxspidata = 0;
+            if std::env::var_os("SJ_TRACE").is_some() {
+                eprintln!("[AUXSPI] cmd=0x{:02X} hold={}", val, hold);
+            }
             match val {
-                0x06 => self.spi_write_enable = true,
-                0x04 => self.spi_write_enable = false,
+                0x06 => self.spi_write_enable = true,  // WREN
+                0x04 => self.spi_write_enable = false, // WRDI
                 _ => {}
             }
             self.spi_pos = 1;
@@ -106,37 +112,35 @@ impl Gamecard {
                     // RDSR
                     self.auxspidata = if self.spi_write_enable { 0x02 } else { 0x00 };
                 }
+                0x01 => {
+                    // WRSR (1 status byte)
+                    self.auxspidata = 0;
+                }
                 0x9F => {
-                    // RDID (JEDEC ID: 512KB ST M45PE40 / Macronix)
-                    self.auxspidata = match self.spi_pos {
-                        1 => 0x20,
-                        2 => 0x40,
-                        3 => 0x13,
-                        _ => 0x00,
-                    };
+                    // RDID (not implemented on EEPROM)
+                    self.auxspidata = 0xFF;
                 }
                 0x03 => {
-                    // READ (3-byte address)
-                    if self.spi_pos <= 3 {
+                    // READ (2-byte address for 64KB EEPROM)
+                    if self.spi_pos <= 2 {
                         self.spi_addr = (self.spi_addr << 8) | (val as u32);
                         self.auxspidata = 0;
                     } else {
-                        let idx = (self.spi_addr as usize) % self.save_data.len();
+                        let idx = (self.spi_addr as usize) & (SAVE_SIZE - 1);
                         self.auxspidata = self.save_data[idx];
-                        self.spi_addr = self.spi_addr.wrapping_add(1);
+                        self.spi_addr = self.spi_addr.wrapping_add(1) & (SAVE_SIZE as u32 - 1);
                     }
                 }
                 0x02 | 0x0A => {
-                    // PAGE PROGRAM / PAGE WRITE (3-byte address)
-                    if self.spi_pos <= 3 {
+                    // WRITE (2-byte address, 128-byte page wrap)
+                    if self.spi_pos <= 2 {
                         self.spi_addr = (self.spi_addr << 8) | (val as u32);
                         self.auxspidata = 0;
                     } else if self.spi_write_enable {
-                        let idx = (self.spi_addr as usize) % self.save_data.len();
+                        let idx = (self.spi_addr as usize) & (SAVE_SIZE - 1);
                         self.save_data[idx] = val;
                         self.save_dirty = true;
-                        // Page wrap at 256 bytes
-                        self.spi_addr = (self.spi_addr & !0xFF) | ((self.spi_addr + 1) & 0xFF);
+                        self.spi_addr = (self.spi_addr & !0x7F) | ((self.spi_addr + 1) & 0x7F);
                     }
                 }
                 _ => {
@@ -147,6 +151,9 @@ impl Gamecard {
         }
 
         if !hold {
+            if self.spi_cmd == 0x02 || self.spi_cmd == 0x0A {
+                self.spi_write_enable = false;
+            }
             self.spi_cmd = 0;
             self.spi_pos = 0;
             self.flush_save();

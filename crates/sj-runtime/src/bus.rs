@@ -358,6 +358,7 @@ pub struct Bus {
     // Active ARM9 overlay tracking
     pub active_ov9: Option<u32>,
     pub ov9_ram_addr: u32,
+    pub ov9_sigs: Vec<[u8; 4]>,
 
     // Peripherals
     pub ipc: Ipc,
@@ -420,6 +421,17 @@ impl Bus {
             postflg7: 1,
             active_ov9: None,
             ov9_ram_addr: 0x0217_6EA0,
+            ov9_sigs: rom
+                .arm9_overlays
+                .iter()
+                .map(|ov| {
+                    let mut sig = [0u8; 4];
+                    if ov.data.len() >= 4 {
+                        sig.copy_from_slice(&ov.data[..4]);
+                    }
+                    sig
+                })
+                .collect(),
             ipc: Ipc::new(),
             dma9: DmaController::new(),
             dma7: DmaController::new(),
@@ -504,6 +516,19 @@ impl Bus {
     }
 
     #[inline]
+    fn update_active_ov9(&mut self) {
+        let base = (self.ov9_ram_addr & 0x003F_FFFF) as usize;
+        if base + 4 > self.main_ram.len() {
+            return;
+        }
+        let sig = &self.main_ram[base..base + 4];
+        self.active_ov9 = self
+            .ov9_sigs
+            .iter()
+            .position(|s| s.as_slice() == sig)
+            .map(|i| i as u32);
+    }
+
     pub fn irq_pending(&self, is_arm9: bool) -> bool {
         if is_arm9 {
             self.ime9 != 0 && (self.ie9 & self.if9) != 0
@@ -588,8 +613,8 @@ impl Bus {
         match addr >> 24 {
             0x02 => {
                 self.main_ram[(addr & 0x003F_FFFF) as usize] = val;
-                if addr == self.ov9_ram_addr {
-                    self.active_ov9 = None; // invalidated on overlay load
+                if addr >= self.ov9_ram_addr && addr < self.ov9_ram_addr + 4 {
+                    self.update_active_ov9();
                 }
             }
             0x03 => self.write_wram8(is_arm9, addr, val),
@@ -902,6 +927,9 @@ impl Bus {
                 if addr == 0x0400_0004 {
                     return (self.dispstat9 as u32) | ((self.vcount as u32) << 16);
                 }
+                if addr == 0x0400_0060 {
+                    return self.gx.read_io(0x060);
+                }
                 return self.ppu.read_io(0, addr - 0x0400_0000);
             }
             if addr >= 0x0400_1000 && addr < 0x0400_1070 {
@@ -1053,6 +1081,10 @@ impl Bus {
                     }
                     return;
                 }
+                if addr == 0x0400_0060 {
+                    self.gx.write_io(0x060, val);
+                    return;
+                }
                 self.ppu.write_io(0, addr - 0x0400_0000, val, mask);
                 return;
             }
@@ -1062,6 +1094,9 @@ impl Bus {
             }
             if addr >= 0x0400_0320 && addr < 0x0400_06C0 {
                 self.gx.write_io(addr - 0x0400_0000, val);
+                if self.gx.fifo_irq_requested() {
+                    self.request_irq(true, 21);
+                }
                 return;
             }
             if addr >= 0x0400_0280 && addr < 0x0400_02C0 {

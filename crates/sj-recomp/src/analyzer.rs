@@ -103,6 +103,20 @@ pub fn analyze_rom(rom: &NdsRom) -> AnalysisResult {
         }
     }
 
+    // 2b. Relocated Mobiclip ITCM video-decoder kernel (copied at runtime from arm9_static to 0x01FF85C0)
+    let mobi_sig = [0xBAu8, 0x05, 0x00, 0xEA, 0x00, 0x01, 0x00, 0x00, 0x9E, 0x00, 0x00, 0x00];
+    if let Some(pos) = rom.arm9_static.windows(mobi_sig.len()).position(|w| w == mobi_sig) {
+        let len = (0x65A0usize).min(rom.arm9_static.len() - pos);
+        arm9_regions.push(CodeRegion {
+            name: "itcm_mobi".to_string(),
+            kind: RegionKind::Arm9Itcm,
+            is_arm9: true,
+            base_addr: 0x01FF_85C0,
+            data: rom.arm9_static[pos..pos + len].to_vec(),
+            functions: Vec::new(),
+        });
+    }
+
     // 3. ARM9 overlays
     for ov in &rom.arm9_overlays {
         if !ov.data.is_empty() {
@@ -117,7 +131,10 @@ pub fn analyze_rom(rom: &NdsRom) -> AnalysisResult {
         }
     }
 
-    let mut arm9_seeds: Vec<(u32, bool)> = vec![(rom.header.arm9_entry & !1, (rom.header.arm9_entry & 1) != 0)];
+    let mut arm9_seeds: Vec<(u32, bool)> = vec![
+        (rom.header.arm9_entry & !1, (rom.header.arm9_entry & 1) != 0),
+        (0x01FF_85C0, false),
+    ];
     // Overlay static_init tables
     for ov in &rom.arm9_overlays {
         if ov.static_init_end > ov.static_init_start {

@@ -291,6 +291,9 @@ impl Emulator {
 
         while cpu.cycles > 0 {
             // Check pending IRQs
+            if is_arm9 && self.bus.gx.fifo_irq_requested() && (self.bus.ie9 & (1 << 21)) != 0 {
+                self.bus.if9 |= 1 << 21;
+            }
             if self.bus.irq_pending(is_arm9) {
                 cpu.halted = false;
                 if !cpu.irq_disabled() {
@@ -325,6 +328,22 @@ impl Emulator {
             };
 
             let Some(func) = func_opt else {
+                if is_arm9 && std::env::var_os("SJ_TRACE").is_some() {
+                    let mut words = [0u32; 8];
+                    for (i, w) in words.iter_mut().enumerate() {
+                        *w = self.bus.read32(true, pc.wrapping_add((i * 4) as u32));
+                    }
+                    let mut max_nz = 0usize;
+                    for (i, &b) in self.bus.itcm.iter().enumerate() {
+                        if b != 0 {
+                            max_nz = i;
+                        }
+                    }
+                    eprintln!(
+                        "[UNCOMPILED DUMP] pc=0x{:08X} words={:08X?} itcm_max_nz=0x{:X}",
+                        pc, words, max_nz
+                    );
+                }
                 let (ime, ie, if_) = if is_arm9 {
                     (self.bus.ime9, self.bus.ie9, self.bus.if9)
                 } else {
