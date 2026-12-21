@@ -7,6 +7,7 @@ pub mod frontend;
 pub mod gx;
 pub mod ipc;
 pub mod math;
+pub mod overlay;
 pub mod ppu;
 pub mod rtc;
 pub mod scheduler;

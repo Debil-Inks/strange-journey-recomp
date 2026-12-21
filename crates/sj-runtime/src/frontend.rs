@@ -14,9 +14,10 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::cpu::RecompFn;
+use crate::overlay::{draw_fps_badge, OverlayAction, SettingsOverlay, UserSettings};
 use crate::scheduler::NativeSystem;
 
 /// NDS KEYINPUT (active-low bits 0..9) + EXTKEYIN (active-low bits 0..1 = X/Y)
@@ -391,7 +392,7 @@ impl AudioSink {
         }
     }
 
-    fn push_samples(&mut self, samples: &[i16]) {
+    fn push_samples(&mut self, samples: &[i16], gain: f32) {
         const NDS_RATE: f64 = 32728.5;
         const TARGET_FRAMES: f64 = 3072.0; // ~64ms at 48 kHz
         let base_step = NDS_RATE / (self.out_rate.max(1) as f64);
@@ -399,6 +400,7 @@ impl AudioSink {
         if frames == 0 {
             return;
         }
+        let gain = gain.clamp(0.0, 2.0);
         if let Ok(mut ar) = self.ring.lock() {
             let cur_frames = (ar.q.len() / 2) as f64;
             // Adaptive rate control keeps ring near TARGET_FRAMES with zero drops/underruns
@@ -410,8 +412,8 @@ impl AudioSink {
                 ar.q.pop_front();
             }
             for i in 0..frames {
-                let l = samples[i * 2] as f32 / 32768.0;
-                let r = samples[i * 2 + 1] as f32 / 32768.0;
+                let l = (samples[i * 2] as f32 / 32768.0) * gain;
+                let r = (samples[i * 2 + 1] as f32 / 32768.0) * gain;
                 while self.resample_pos < 1.0 {
                     let t = self.resample_pos as f32;
                     ar.q.push_back(self.prev_l + (l - self.prev_l) * t);
@@ -426,17 +428,86 @@ impl AudioSink {
     }
 }
 
+#[inline]
+fn sample_bilinear(fb: &[u32; 256 * 192], fx: f32, fy: f32) -> u32 {
+    let x0 = (fx as usize).min(255);
+    let y0 = (fy as usize).min(191);
+    let x1 = (x0 + 1).min(255);
+    let y1 = (y0 + 1).min(191);
+    let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+    let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+    let c00 = fb[y0 * 256 + x0];
+    let c10 = fb[y0 * 256 + x1];
+    let c01 = fb[y1 * 256 + x0];
+    let c11 = fb[y1 * 256 + x1];
+    let lerp = |shift: u32| -> u32 {
+        let v00 = ((c00 >> shift) & 0xFF) as f32;
+        let v10 = ((c10 >> shift) & 0xFF) as f32;
+        let v01 = ((c01 >> shift) & 0xFF) as f32;
+        let v11 = ((c11 >> shift) & 0xFF) as f32;
+        let top = v00 + (v10 - v00) * tx;
+        let bot = v01 + (v11 - v01) * tx;
+        (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u32
+    };
+    (lerp(16) << 16) | (lerp(8) << 8) | lerp(0)
+}
+
+fn compute_screen_rects(
+    w: usize,
+    h: usize,
+    side_by_side: bool,
+    keep_aspect: bool,
+) -> ((usize, usize, usize, usize), (usize, usize, usize, usize)) {
+    if !keep_aspect {
+        if side_by_side {
+            let hw = w / 2;
+            ((0, 0, hw, h), (hw, 0, w - hw, h))
+        } else {
+            let hh = h / 2;
+            ((0, 0, w, hh), (0, hh, w, h - hh))
+        }
+    } else if side_by_side {
+        // Total aspect 512:192
+        let scale_w = w as f64 / 512.0;
+        let scale_h = h as f64 / 192.0;
+        let s = scale_w.min(scale_h);
+        let tw = ((512.0 * s).round() as usize).clamp(2, w);
+        let th = ((192.0 * s).round() as usize).clamp(1, h);
+        let ox = (w - tw) / 2;
+        let oy = (h - th) / 2;
+        let hw = tw / 2;
+        ((ox, oy, hw, th), (ox + hw, oy, tw - hw, th))
+    } else {
+        // Total aspect 256:384
+        let scale_w = w as f64 / 256.0;
+        let scale_h = h as f64 / 384.0;
+        let s = scale_w.min(scale_h);
+        let tw = ((256.0 * s).round() as usize).clamp(1, w);
+        let th = ((384.0 * s).round() as usize).clamp(2, h);
+        let ox = (w - tw) / 2;
+        let oy = (h - th) / 2;
+        let hh = th / 2;
+        ((ox, oy, tw, hh), (ox, oy + hh, tw, th - hh))
+    }
+}
+
 struct GuiApp {
     sys: NativeSystem,
     config: RunConfig,
+    settings: UserSettings,
+    settings_path: PathBuf,
+    overlay: SettingsOverlay,
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     surface_size: (u32, u32),
-    scale_layout: (u32, u32, bool),
-    scale_x: Vec<usize>,
-    scale_y: Vec<usize>,
+    scale_layout: (usize, usize, bool, bool),
+    top_rect: (usize, usize, usize, usize),
+    bottom_rect: (usize, usize, usize, usize),
+    top_sx: Vec<usize>,
+    top_sy: Vec<usize>,
+    bot_sx: Vec<usize>,
+    bot_sy: Vec<usize>,
     audio: AudioSink,
-    side_by_side: bool,
     keys: u16,
     ext_keys: u16,
     mouse_down: bool,
@@ -444,45 +515,84 @@ struct GuiApp {
     touch: Option<(u8, u8)>,
     frame_count: u64,
     last_frame: Instant,
+    fps_display: f64,
+    fps_frames: u32,
+    fps_timer: Instant,
     audio_scratch: Vec<i16>,
 }
 
 impl GuiApp {
     fn logical_dims(&self) -> (u32, u32) {
-        let s = self.config.scale.max(1);
-        if self.side_by_side {
-            (512 * s, 192 * s)
-        } else {
-            (256 * s, 384 * s)
+        self.settings.logical_dims()
+    }
+
+    fn apply_video_settings(&mut self) {
+        if let Some(win) = &self.window {
+            if self.settings.fullscreen {
+                win.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            } else {
+                win.set_fullscreen(None);
+                let (w, h) = self.logical_dims();
+                let _ = win.request_inner_size(LogicalSize::new(w, h));
+            }
+            win.request_redraw();
+        }
+        self.scale_layout = (0, 0, false, false);
+        self.settings.save(&self.settings_path);
+    }
+
+    fn handle_overlay_action(&mut self, action: OverlayAction) {
+        match action {
+            OverlayAction::None => {}
+            OverlayAction::Close => {
+                self.settings.save(&self.settings_path);
+                self.last_frame = Instant::now();
+            }
+            OverlayAction::ApplyVideo => {
+                self.apply_video_settings();
+            }
+            OverlayAction::SettingsChanged => {
+                self.settings.save(&self.settings_path);
+            }
+            OverlayAction::FlushSave => {
+                self.sys.flush_save();
+            }
+            OverlayAction::Screenshot => {
+                let dir = self
+                    .config
+                    .screenshot_dir
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("screenshots"));
+                let path = dir.join(format!("screenshot_{:06}.png", self.frame_count));
+                let _ = save_dual_screen_png(
+                    &path,
+                    self.sys.framebuffer_top(),
+                    self.sys.framebuffer_bottom(),
+                );
+            }
+        }
+        if let Some(win) = &self.window {
+            win.request_redraw();
         }
     }
 
     fn update_touch_from_mouse(&mut self) {
-        if !self.mouse_down {
+        if !self.mouse_down || self.overlay.open {
             self.touch = None;
             return;
         }
-        let Some(win) = &self.window else {
-            return;
-        };
-        let size = win.inner_size();
-        if size.width == 0 || size.height == 0 {
+        let (bx, by, bw, bh) = self.bottom_rect;
+        if bw == 0 || bh == 0 {
+            self.touch = None;
             return;
         }
-        let nx = self.mouse_pos.0 / size.width as f64;
-        let ny = self.mouse_pos.1 / size.height as f64;
-
-        if self.side_by_side {
-            if (0.5..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny) {
-                let tx = (((nx - 0.5) * 2.0) * 255.0).clamp(0.0, 255.0) as u8;
-                let ty = (ny * 191.0).clamp(0.0, 191.0) as u8;
-                self.touch = Some((tx, ty));
-            } else {
-                self.touch = None;
-            }
-        } else if (0.0..=1.0).contains(&nx) && (0.5..=1.0).contains(&ny) {
+        let mx = self.mouse_pos.0;
+        let my = self.mouse_pos.1;
+        if mx >= bx as f64 && mx < (bx + bw) as f64 && my >= by as f64 && my < (by + bh) as f64 {
+            let nx = (mx - bx as f64) / bw as f64;
+            let ny = (my - by as f64) / bh as f64;
             let tx = (nx * 255.0).clamp(0.0, 255.0) as u8;
-            let ty = (((ny - 0.5) * 2.0) * 191.0).clamp(0.0, 191.0) as u8;
+            let ty = (ny * 191.0).clamp(0.0, 191.0) as u8;
             self.touch = Some((tx, ty));
         } else {
             self.touch = None;
@@ -510,78 +620,82 @@ impl GuiApp {
             return;
         };
 
-        if self.scale_layout != (w, h, self.side_by_side) {
-            self.scale_x.clear();
-            self.scale_y.clear();
-            if self.side_by_side {
-                let half_w = (w / 2).max(1) as usize;
-                let right_w = (w - w / 2).max(1) as usize;
-                self.scale_x.reserve(w as usize);
-                for x in 0..w as usize {
-                    let sx = if x < (w / 2) as usize {
-                        (x * 256 / half_w).min(255)
-                    } else {
-                        ((x - (w / 2) as usize) * 256 / right_w).min(255)
-                    };
-                    self.scale_x.push(sx);
-                }
-                self.scale_y.reserve(h as usize);
-                for y in 0..h as usize {
-                    self.scale_y.push((y * 192 / h as usize).min(191));
-                }
-            } else {
-                let half_h = (h / 2).max(1) as usize;
-                let bot_h = (h - h / 2).max(1) as usize;
-                self.scale_x.reserve(w as usize);
-                for x in 0..w as usize {
-                    self.scale_x.push((x * 256 / w as usize).min(255));
-                }
-                self.scale_y.reserve(h as usize);
-                for y in 0..h as usize {
-                    let sy = if y < (h / 2) as usize {
-                        (y * 192 / half_h).min(191)
-                    } else {
-                        ((y - (h / 2) as usize) * 192 / bot_h).min(191)
-                    };
-                    self.scale_y.push(sy);
-                }
-            }
-            self.scale_layout = (w, h, self.side_by_side);
+        let wu = w as usize;
+        let hu = h as usize;
+        if self.scale_layout != (wu, hu, self.settings.side_by_side, self.settings.keep_aspect) {
+            let (tr, br) = compute_screen_rects(
+                wu,
+                hu,
+                self.settings.side_by_side,
+                self.settings.keep_aspect,
+            );
+            self.top_rect = tr;
+            self.bottom_rect = br;
+            self.top_sx = (0..tr.2)
+                .map(|x| (x * 256 / tr.2.max(1)).min(255))
+                .collect();
+            self.top_sy = (0..tr.3)
+                .map(|y| (y * 192 / tr.3.max(1)).min(191))
+                .collect();
+            self.bot_sx = (0..br.2)
+                .map(|x| (x * 256 / br.2.max(1)).min(255))
+                .collect();
+            self.bot_sy = (0..br.3)
+                .map(|y| (y * 192 / br.3.max(1)).min(191))
+                .collect();
+            self.scale_layout = (wu, hu, self.settings.side_by_side, self.settings.keep_aspect);
+        }
+
+        if self.settings.keep_aspect {
+            buf[..wu * hu].fill(0);
         }
 
         let top = self.sys.framebuffer_top();
         let bot = self.sys.framebuffer_bottom();
-        let wu = w as usize;
-        let hu = h as usize;
+        let (tx, ty, tw, th) = self.top_rect;
+        let (bx, by, bw, bh) = self.bottom_rect;
 
-        if self.side_by_side {
-            let half_w = (w / 2) as usize;
-            for y in 0..hu {
-                let row_off = self.scale_y[y] * 256;
-                let dst_row = &mut buf[y * wu..(y + 1) * wu];
-                for x in 0..half_w {
-                    dst_row[x] = top[row_off + self.scale_x[x]] & 0x00FF_FFFF;
+        if self.settings.bilinear {
+            let top_inv_x = 255.0 / (tw.saturating_sub(1).max(1) as f32);
+            let top_inv_y = 191.0 / (th.saturating_sub(1).max(1) as f32);
+            for y in 0..th {
+                let fy = y as f32 * top_inv_y;
+                let dst = &mut buf[(ty + y) * wu + tx..(ty + y) * wu + tx + tw];
+                for x in 0..tw {
+                    dst[x] = sample_bilinear(top, x as f32 * top_inv_x, fy);
                 }
-                for x in half_w..wu {
-                    dst_row[x] = bot[row_off + self.scale_x[x]] & 0x00FF_FFFF;
+            }
+            let bot_inv_x = 255.0 / (bw.saturating_sub(1).max(1) as f32);
+            let bot_inv_y = 191.0 / (bh.saturating_sub(1).max(1) as f32);
+            for y in 0..bh {
+                let fy = y as f32 * bot_inv_y;
+                let dst = &mut buf[(by + y) * wu + bx..(by + y) * wu + bx + bw];
+                for x in 0..bw {
+                    dst[x] = sample_bilinear(bot, x as f32 * bot_inv_x, fy);
                 }
             }
         } else {
-            let half_h = (h / 2) as usize;
-            for y in 0..half_h {
-                let row_off = self.scale_y[y] * 256;
-                let dst_row = &mut buf[y * wu..(y + 1) * wu];
-                for x in 0..wu {
-                    dst_row[x] = top[row_off + self.scale_x[x]] & 0x00FF_FFFF;
+            for y in 0..th {
+                let row_off = self.top_sy[y] * 256;
+                let dst = &mut buf[(ty + y) * wu + tx..(ty + y) * wu + tx + tw];
+                for x in 0..tw {
+                    dst[x] = top[row_off + self.top_sx[x]] & 0x00FF_FFFF;
                 }
             }
-            for y in half_h..hu {
-                let row_off = self.scale_y[y] * 256;
-                let dst_row = &mut buf[y * wu..(y + 1) * wu];
-                for x in 0..wu {
-                    dst_row[x] = bot[row_off + self.scale_x[x]] & 0x00FF_FFFF;
+            for y in 0..bh {
+                let row_off = self.bot_sy[y] * 256;
+                let dst = &mut buf[(by + y) * wu + bx..(by + y) * wu + bx + bw];
+                for x in 0..bw {
+                    dst[x] = bot[row_off + self.bot_sx[x]] & 0x00FF_FFFF;
                 }
             }
+        }
+
+        if self.settings.show_fps && !self.overlay.open {
+            draw_fps_badge(&mut buf, wu, hu, self.fps_display);
+        }
+        if self.overlay.open {
+            self.overlay.draw_overlay(&mut buf, wu, hu, &self.settings);
         }
 
         let _ = buf.present();
@@ -594,9 +708,12 @@ impl ApplicationHandler for GuiApp {
             return;
         }
         let (w, h) = self.logical_dims();
-        let attrs = Window::default_attributes()
-            .with_title("Shin Megami Tensei: Strange Journey (Native Recomp)")
+        let mut attrs = Window::default_attributes()
+            .with_title("Shin Megami Tensei: Strange Journey (Native Recomp) [Esc: Settings]")
             .with_inner_size(LogicalSize::new(w, h));
+        if self.settings.fullscreen {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
         if let Ok(win) = event_loop.create_window(attrs) {
             let win = Arc::new(win);
             if let Ok(ctx) = softbuffer::Context::new(Arc::clone(&win)) {
@@ -611,18 +728,31 @@ impl ApplicationHandler for GuiApp {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
+                self.settings.save(&self.settings_path);
                 self.sys.flush_save();
                 event_loop.exit();
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    if pressed && code == KeyCode::Tab {
-                        self.side_by_side = !self.side_by_side;
-                        if let Some(win) = &self.window {
-                            let (w, h) = self.logical_dims();
-                            let _ = win.request_inner_size(LogicalSize::new(w, h));
+                    if self.overlay.open {
+                        if pressed {
+                            let action = self.overlay.handle_key(code, &mut self.settings);
+                            self.handle_overlay_action(action);
                         }
+                        return;
+                    }
+                    if pressed && (code == KeyCode::Escape || code == KeyCode::F1) {
+                        self.overlay.toggle();
+                        self.keys = 0;
+                        self.ext_keys = 0;
+                        self.touch = None;
+                        if let Some(win) = &self.window {
+                            win.request_redraw();
+                        }
+                    } else if pressed && code == KeyCode::Tab {
+                        self.settings.side_by_side = !self.settings.side_by_side;
+                        self.apply_video_settings();
                     } else if pressed && code == KeyCode::F12 {
                         let dir = self
                             .config
@@ -630,23 +760,13 @@ impl ApplicationHandler for GuiApp {
                             .clone()
                             .unwrap_or_else(|| PathBuf::from("screenshots"));
                         let path = dir.join(format!("screenshot_{:06}.png", self.frame_count));
-                        let _ = save_dual_screen_png(&path, self.sys.framebuffer_top(), self.sys.framebuffer_bottom());
+                        let _ = save_dual_screen_png(
+                            &path,
+                            self.sys.framebuffer_top(),
+                            self.sys.framebuffer_bottom(),
+                        );
                     } else {
-                        let (km, em) = match code {
-                            KeyCode::ArrowUp => (KEY_UP, 0),
-                            KeyCode::ArrowDown => (KEY_DOWN, 0),
-                            KeyCode::ArrowLeft => (KEY_LEFT, 0),
-                            KeyCode::ArrowRight => (KEY_RIGHT, 0),
-                            KeyCode::KeyZ => (KEY_A, 0),
-                            KeyCode::KeyX => (KEY_B, 0),
-                            KeyCode::KeyA => (0, EXT_X),
-                            KeyCode::KeyS => (0, EXT_Y),
-                            KeyCode::KeyQ => (KEY_L, 0),
-                            KeyCode::KeyW => (KEY_R, 0),
-                            KeyCode::Enter => (KEY_START, 0),
-                            KeyCode::ShiftRight => (KEY_SELECT, 0),
-                            _ => (0, 0),
-                        };
+                        let (km, em) = self.settings.bindings.mask_for_key(code);
                         if pressed {
                             self.keys |= km;
                             self.ext_keys |= em;
@@ -659,15 +779,34 @@ impl ApplicationHandler for GuiApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse_pos = (position.x, position.y);
-                self.update_touch_from_mouse();
+                if self.overlay.open {
+                    if self.overlay.handle_mouse_move(position.x, position.y) {
+                        if let Some(win) = &self.window {
+                            win.request_redraw();
+                        }
+                    }
+                } else {
+                    self.update_touch_from_mouse();
+                }
             }
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
                 ..
             } => {
-                self.mouse_down = state == ElementState::Pressed;
-                self.update_touch_from_mouse();
+                if self.overlay.open {
+                    if state == ElementState::Pressed {
+                        let action = self.overlay.handle_mouse_click(
+                            self.mouse_pos.0,
+                            self.mouse_pos.1,
+                            &mut self.settings,
+                        );
+                        self.handle_overlay_action(action);
+                    }
+                } else {
+                    self.mouse_down = state == ElementState::Pressed;
+                    self.update_touch_from_mouse();
+                }
             }
             WindowEvent::RedrawRequested => {
                 self.present();
@@ -677,62 +816,106 @@ impl ApplicationHandler for GuiApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let frame_dur = Duration::from_nanos(16_688_154); // ~59.9227 Hz NDS refresh
+        if self.overlay.open {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(33),
+            ));
+            return;
+        }
+        let frame_dur = self.settings.speed.frame_duration();
         let now = Instant::now();
-        if now.duration_since(self.last_frame) >= frame_dur {
-            self.last_frame += frame_dur;
-            if now.duration_since(self.last_frame) > frame_dur * 3 {
+        let should_run = frame_dur.is_zero() || now.duration_since(self.last_frame) >= frame_dur;
+        if should_run {
+            if frame_dur.is_zero() {
                 self.last_frame = now;
+            } else {
+                self.last_frame += frame_dur;
+                if now.duration_since(self.last_frame) > frame_dur * 3 {
+                    self.last_frame = now;
+                }
             }
             self.sys.set_keys(self.keys, self.ext_keys);
             self.sys.set_touch(self.touch);
             if let Err(e) = self.sys.run_frame() {
                 eprintln!("Frame error: {}", e);
+                self.settings.save(&self.settings_path);
                 self.sys.flush_save();
                 event_loop.exit();
                 return;
             }
             self.frame_count += 1;
+            self.fps_frames += 1;
+            let fps_elapsed = now.duration_since(self.fps_timer).as_secs_f64();
+            if fps_elapsed >= 0.5 {
+                self.fps_display = self.fps_frames as f64 / fps_elapsed;
+                self.fps_frames = 0;
+                self.fps_timer = now;
+            }
 
             self.audio_scratch.clear();
             self.sys.drain_audio_samples(&mut self.audio_scratch);
             if !self.audio_scratch.is_empty() {
-                self.audio.push_samples(&self.audio_scratch);
+                self.audio
+                    .push_samples(&self.audio_scratch, self.settings.audio_gain());
             }
 
             if let Some(win) = &self.window {
                 win.request_redraw();
             }
         }
-        let next_frame = self.last_frame + frame_dur;
-        if next_frame <= Instant::now() {
+        if frame_dur.is_zero() {
             event_loop.set_control_flow(ControlFlow::Poll);
         } else {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(next_frame));
+            let next_frame = self.last_frame + frame_dur;
+            if next_frame <= Instant::now() {
+                event_loop.set_control_flow(ControlFlow::Poll);
+            } else {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(next_frame));
+            }
         }
     }
 }
 
 fn run_gui(sys: NativeSystem, config: RunConfig) -> Result<(), String> {
+    let settings_path = config.rom_path.with_file_name("strange-journey.cfg");
+    let mut settings = UserSettings::load(&settings_path).unwrap_or_else(|| {
+        let mut s = UserSettings::default();
+        s.scale = config.scale.clamp(1, 5);
+        s
+    });
+    if config.scale != 2 && UserSettings::load(&settings_path).is_none() {
+        settings.scale = config.scale.clamp(1, 5);
+    }
+
     let event_loop = EventLoop::new().map_err(|e| format!("winit EventLoop failed: {e}"))?;
+    let now = Instant::now();
     let mut app = GuiApp {
         sys,
         config,
+        settings,
+        settings_path,
+        overlay: SettingsOverlay::new(),
         window: None,
         surface: None,
         surface_size: (0, 0),
-        scale_layout: (0, 0, false),
-        scale_x: Vec::new(),
-        scale_y: Vec::new(),
+        scale_layout: (0, 0, false, false),
+        top_rect: (0, 0, 0, 0),
+        bottom_rect: (0, 0, 0, 0),
+        top_sx: Vec::new(),
+        top_sy: Vec::new(),
+        bot_sx: Vec::new(),
+        bot_sy: Vec::new(),
         audio: AudioSink::new(),
-        side_by_side: false,
         keys: 0,
         ext_keys: 0,
         mouse_down: false,
         mouse_pos: (0.0, 0.0),
         touch: None,
         frame_count: 0,
-        last_frame: Instant::now(),
+        last_frame: now,
+        fps_display: 60.0,
+        fps_frames: 0,
+        fps_timer: now,
         audio_scratch: Vec::with_capacity(2048),
     };
     event_loop
