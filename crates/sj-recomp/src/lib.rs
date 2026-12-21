@@ -122,4 +122,39 @@ mod tests {
         assert!(out.contains("cpu.set_thumb((addr & 1) != 0);"));
         assert!(out.contains("DispatchAction::Jump"));
     }
+
+    #[test]
+    fn test_halfword_reg_nonzero_reserved_bits_undefined() {
+        // Valid: LDRH R0, [R1, R2] -> E19100B2 (bits 11..8 = 0)
+        assert!(matches!(
+            decode_arm(0xE191_00B2),
+            ArmInsn::HalfwordTransfer { op: HalfwordOp::Ldrh, .. }
+        ));
+        // Invalid: bits 11..8 = 0x5 with I=0 -> Undefined
+        assert_eq!(decode_arm(0xE191_05B2), ArmInsn::Undefined(0xE191_05B2));
+    }
+
+    #[test]
+    fn test_swi_and_mcr_emit_halt_yield() {
+        // 0x02000800: SWI 0x050000 (EF050000)
+        // 0x02000804: MCR p15, 0, R0, c7, c0, 4 (EE070F90)
+        // 0x02000808: BX LR (E12FFF1E)
+        let mut bytes = Vec::new();
+        for w in [0xEF05_0000u32, 0xEE07_0F90, 0xE12F_FF1E] {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let region = analyze_single_region(
+            "arm9",
+            RegionKind::Arm9Static,
+            true,
+            0x0200_0800,
+            bytes,
+            &[(0x0200_0800, false)],
+        );
+        let mut out = String::new();
+        emitter::emit_function(&mut out, &region, &region.functions[0], "fn_02000800");
+        assert!(out.contains("cpu.cp15_mcr(bus, 7, 0, 0, 4, cpu.r[0]);"));
+        assert!(out.contains("if cpu.halted { return DispatchAction::Yield(0x02000804); }"));
+        assert!(out.contains("if cpu.halted { return DispatchAction::Yield(0x02000808); }"));
+    }
 }

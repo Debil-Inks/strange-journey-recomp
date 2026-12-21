@@ -13,48 +13,11 @@ pub fn handle_swi(cpu: &mut Cpu, bus: &mut Bus, num: u8) {
         }
         0x04 => {
             // IntrWait(r0 = discard_old, r1 = irq_mask)
-            let discard = cpu.r[0] != 0;
-            let mask = cpu.r[1];
-            let flags_addr = if cpu.is_arm9 {
-                cpu.dtcm_base.wrapping_add(0x3FF8)
-            } else {
-                0x0380_FFF8
-            };
-            if discard {
-                let cur = bus.read32(cpu.is_arm9, flags_addr);
-                bus.write32(cpu.is_arm9, flags_addr, cur & !mask);
-            }
-            let cur = bus.read32(cpu.is_arm9, flags_addr);
-            if (cur & mask) != 0 {
-                bus.write32(cpu.is_arm9, flags_addr, cur & !mask);
-            } else {
-                // Enable IME and halt until IRQ
-                if cpu.is_arm9 {
-                    bus.ime9 = 1;
-                } else {
-                    bus.ime7 = 1;
-                }
-                cpu.halted = true;
-            }
+            intr_wait(cpu, bus, cpu.r[0] != 0, cpu.r[1]);
         }
         0x05 => {
             // VBlankIntrWait() -> IntrWait(1, 1)
-            let flags_addr = if cpu.is_arm9 {
-                cpu.dtcm_base.wrapping_add(0x3FF8)
-            } else {
-                0x0380_FFF8
-            };
-            let cur = bus.read32(cpu.is_arm9, flags_addr);
-            if (cur & 1) != 0 {
-                bus.write32(cpu.is_arm9, flags_addr, cur & !1);
-            } else {
-                if cpu.is_arm9 {
-                    bus.ime9 = 1;
-                } else {
-                    bus.ime7 = 1;
-                }
-                cpu.halted = true;
-            }
+            intr_wait(cpu, bus, true, 1);
         }
         0x06 => {
             // Halt()
@@ -120,7 +83,7 @@ pub fn handle_swi(cpu: &mut Cpu, bus: &mut Bus, num: u8) {
             let mut src = cpu.r[0] & !3;
             let mut dst = cpu.r[1] & !3;
             let cnt = cpu.r[2];
-            let count = (cnt & 0x001F_FFFF + 7) & !7;
+            let count = ((cnt & 0x001F_FFFF) + 7) & !7;
             let fixed = (cnt & (1 << 24)) != 0;
             for _ in 0..count {
                 let v = bus.read32(cpu.is_arm9, src);
@@ -262,6 +225,31 @@ pub fn handle_swi(cpu: &mut Cpu, bus: &mut Bus, num: u8) {
     }
 }
 
+fn intr_wait(cpu: &mut Cpu, bus: &mut Bus, discard: bool, mask: u32) {
+    let flags_addr = if cpu.is_arm9 {
+        cpu.dtcm_base.wrapping_add(0x3FF8)
+    } else {
+        0x0380_FFF8
+    };
+    if discard {
+        let cur = bus.read32(cpu.is_arm9, flags_addr);
+        bus.write32(cpu.is_arm9, flags_addr, cur & !mask);
+    }
+    let cur = bus.read32(cpu.is_arm9, flags_addr);
+    if mask != 0 && (cur & mask) != 0 {
+        bus.write32(cpu.is_arm9, flags_addr, cur & !mask);
+        cpu.intr_wait_mask = None;
+    } else {
+        if cpu.is_arm9 {
+            bus.ime9 = 1;
+        } else {
+            bus.ime7 = 1;
+        }
+        cpu.intr_wait_mask = if mask != 0 { Some(mask) } else { None };
+        cpu.halted = true;
+    }
+}
+
 fn lz77_uncomp(is_arm9: bool, bus: &mut Bus, mut src: u32, mut dst: u32, vram_16bit: bool) {
     let header = bus.read32(is_arm9, src);
     src = src.wrapping_add(4);
@@ -321,6 +309,9 @@ fn lz77_uncomp(is_arm9: bool, bus: &mut Bus, mut src: u32, mut dst: u32, vram_16
 fn huff_uncomp(is_arm9: bool, bus: &mut Bus, src: u32, mut dst: u32) {
     let header = bus.read32(is_arm9, src);
     let data_bits = header & 0xF;
+    if data_bits == 0 {
+        return;
+    }
     let out_size = (header >> 8) as usize;
     let tree_size = (bus.read8(is_arm9, src.wrapping_add(4)) as u32 + 1) * 2;
     let tree_base = src.wrapping_add(5);
@@ -414,5 +405,51 @@ fn rl_uncomp(is_arm9: bool, bus: &mut Bus, mut src: u32, mut dst: u32, vram_16bi
             bus.write8(is_arm9, dst, b);
             dst = dst.wrapping_add(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sj_nds::NdsRom;
+
+    fn dummy_bus() -> Bus {
+        let mut raw = vec![0u8; 0x1000];
+        // minimal header: arm9_size=0, arm7_size=0, ov9_size=0
+        raw[0x28..0x2C].copy_from_slice(&0x0200_0000u32.to_le_bytes());
+        raw[0x38..0x3C].copy_from_slice(&0x0238_0000u32.to_le_bytes());
+        let rom = NdsRom::from_bytes(raw).unwrap();
+        Bus::new(&rom, None)
+    }
+
+    #[test]
+    fn test_cpu_fast_set_copies_words() {
+        let mut bus = dummy_bus();
+        let mut cpu = Cpu::new(true);
+        let src = 0x0200_1000;
+        let dst = 0x0200_2000;
+        for i in 0..8u32 {
+            bus.write32(true, src + i * 4, 0x1122_3300 + i);
+        }
+        cpu.r[0] = src;
+        cpu.r[1] = dst;
+        cpu.r[2] = 5; // rounded up to 8 words
+        handle_swi(&mut cpu, &mut bus, 0x0C);
+        for i in 0..8u32 {
+            assert_eq!(bus.read32(true, dst + i * 4), 0x1122_3300 + i);
+        }
+    }
+
+    #[test]
+    fn test_vblank_intr_wait_discards_old_flag_and_halts() {
+        let mut bus = dummy_bus();
+        let mut cpu = Cpu::new(true);
+        let flags_addr = cpu.dtcm_base.wrapping_add(0x3FF8);
+        bus.write32(true, flags_addr, 0x0000_0001);
+        handle_swi(&mut cpu, &mut bus, 0x05);
+        assert!(cpu.halted);
+        assert_eq!(cpu.intr_wait_mask, Some(1));
+        assert_eq!(bus.read32(true, flags_addr), 0);
+        assert_eq!(bus.ime9, 1);
     }
 }

@@ -239,6 +239,7 @@ fn run_headless(sys: &mut NativeSystem, config: &RunConfig) -> Result<(), String
         nz(&sys.bus.palette[..]), sys.bus.vramcnt
     );
 
+    sys.flush_save();
     Ok(())
 }
 
@@ -431,6 +432,9 @@ struct GuiApp {
     window: Option<Arc<Window>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     surface_size: (u32, u32),
+    scale_layout: (u32, u32, bool),
+    scale_x: Vec<usize>,
+    scale_y: Vec<usize>,
     audio: AudioSink,
     side_by_side: bool,
     keys: u16,
@@ -506,37 +510,76 @@ impl GuiApp {
             return;
         };
 
+        if self.scale_layout != (w, h, self.side_by_side) {
+            self.scale_x.clear();
+            self.scale_y.clear();
+            if self.side_by_side {
+                let half_w = (w / 2).max(1) as usize;
+                let right_w = (w - w / 2).max(1) as usize;
+                self.scale_x.reserve(w as usize);
+                for x in 0..w as usize {
+                    let sx = if x < (w / 2) as usize {
+                        (x * 256 / half_w).min(255)
+                    } else {
+                        ((x - (w / 2) as usize) * 256 / right_w).min(255)
+                    };
+                    self.scale_x.push(sx);
+                }
+                self.scale_y.reserve(h as usize);
+                for y in 0..h as usize {
+                    self.scale_y.push((y * 192 / h as usize).min(191));
+                }
+            } else {
+                let half_h = (h / 2).max(1) as usize;
+                let bot_h = (h - h / 2).max(1) as usize;
+                self.scale_x.reserve(w as usize);
+                for x in 0..w as usize {
+                    self.scale_x.push((x * 256 / w as usize).min(255));
+                }
+                self.scale_y.reserve(h as usize);
+                for y in 0..h as usize {
+                    let sy = if y < (h / 2) as usize {
+                        (y * 192 / half_h).min(191)
+                    } else {
+                        ((y - (h / 2) as usize) * 192 / bot_h).min(191)
+                    };
+                    self.scale_y.push(sy);
+                }
+            }
+            self.scale_layout = (w, h, self.side_by_side);
+        }
+
         let top = self.sys.framebuffer_top();
         let bot = self.sys.framebuffer_bottom();
+        let wu = w as usize;
+        let hu = h as usize;
 
         if self.side_by_side {
-            let half_w = w / 2;
-            for y in 0..h {
-                let sy = ((y as usize) * 192 / (h as usize)).min(191);
-                for x in 0..w {
-                    let px = if x < half_w {
-                        let sx = ((x as usize) * 256 / (half_w.max(1) as usize)).min(255);
-                        top[sy * 256 + sx]
-                    } else {
-                        let sx = (((x - half_w) as usize) * 256 / ((w - half_w).max(1) as usize)).min(255);
-                        bot[sy * 256 + sx]
-                    };
-                    buf[(y * w + x) as usize] = px & 0x00FF_FFFF;
+            let half_w = (w / 2) as usize;
+            for y in 0..hu {
+                let row_off = self.scale_y[y] * 256;
+                let dst_row = &mut buf[y * wu..(y + 1) * wu];
+                for x in 0..half_w {
+                    dst_row[x] = top[row_off + self.scale_x[x]] & 0x00FF_FFFF;
+                }
+                for x in half_w..wu {
+                    dst_row[x] = bot[row_off + self.scale_x[x]] & 0x00FF_FFFF;
                 }
             }
         } else {
-            let half_h = h / 2;
-            for y in 0..h {
-                for x in 0..w {
-                    let sx = ((x as usize) * 256 / (w as usize)).min(255);
-                    let px = if y < half_h {
-                        let sy = ((y as usize) * 192 / (half_h.max(1) as usize)).min(191);
-                        top[sy * 256 + sx]
-                    } else {
-                        let sy = (((y - half_h) as usize) * 192 / ((h - half_h).max(1) as usize)).min(191);
-                        bot[sy * 256 + sx]
-                    };
-                    buf[(y * w + x) as usize] = px & 0x00FF_FFFF;
+            let half_h = (h / 2) as usize;
+            for y in 0..half_h {
+                let row_off = self.scale_y[y] * 256;
+                let dst_row = &mut buf[y * wu..(y + 1) * wu];
+                for x in 0..wu {
+                    dst_row[x] = top[row_off + self.scale_x[x]] & 0x00FF_FFFF;
+                }
+            }
+            for y in half_h..hu {
+                let row_off = self.scale_y[y] * 256;
+                let dst_row = &mut buf[y * wu..(y + 1) * wu];
+                for x in 0..wu {
+                    dst_row[x] = bot[row_off + self.scale_x[x]] & 0x00FF_FFFF;
                 }
             }
         }
@@ -567,7 +610,10 @@ impl ApplicationHandler for GuiApp {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.sys.flush_save();
+                event_loop.exit();
+            }
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
                 if let PhysicalKey::Code(code) = event.physical_key {
@@ -642,6 +688,7 @@ impl ApplicationHandler for GuiApp {
             self.sys.set_touch(self.touch);
             if let Err(e) = self.sys.run_frame() {
                 eprintln!("Frame error: {}", e);
+                self.sys.flush_save();
                 event_loop.exit();
                 return;
             }
@@ -658,11 +705,10 @@ impl ApplicationHandler for GuiApp {
             }
         }
         let next_frame = self.last_frame + frame_dur;
-        let now2 = Instant::now();
-        if next_frame <= now2 || next_frame.duration_since(now2) < Duration::from_millis(2) {
+        if next_frame <= Instant::now() {
             event_loop.set_control_flow(ControlFlow::Poll);
         } else {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(next_frame - Duration::from_millis(1)));
+            event_loop.set_control_flow(ControlFlow::WaitUntil(next_frame));
         }
     }
 }
@@ -675,6 +721,9 @@ fn run_gui(sys: NativeSystem, config: RunConfig) -> Result<(), String> {
         window: None,
         surface: None,
         surface_size: (0, 0),
+        scale_layout: (0, 0, false),
+        scale_x: Vec::new(),
+        scale_y: Vec::new(),
         audio: AudioSink::new(),
         side_by_side: false,
         keys: 0,

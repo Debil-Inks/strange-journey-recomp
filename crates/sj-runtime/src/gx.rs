@@ -57,6 +57,77 @@ struct Vertex {
     v: f32,
 }
 
+#[inline]
+fn lerp_vertex(a: &Vertex, b: &Vertex, t: f32) -> Vertex {
+    Vertex {
+        x: a.x + (b.x - a.x) * t,
+        y: a.y + (b.y - a.y) * t,
+        z: a.z + (b.z - a.z) * t,
+        w: a.w + (b.w - a.w) * t,
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        u: a.u + (b.u - a.u) * t,
+        v: a.v + (b.v - a.v) * t,
+    }
+}
+
+/// Sutherland-Hodgman clip of a convex clip-space polygon against a single half-space `eval(v) >= 0`.
+fn clip_poly_plane<F: Fn(&Vertex) -> f32>(
+    src: &[Vertex],
+    src_len: usize,
+    dst: &mut [Vertex; 8],
+    eval: F,
+) -> usize {
+    if src_len == 0 {
+        return 0;
+    }
+    let mut out_len = 0usize;
+    let mut prev = src[src_len - 1];
+    let mut prev_d = eval(&prev);
+
+    for i in 0..src_len {
+        let cur = src[i];
+        let cur_d = eval(&cur);
+        let prev_in = prev_d >= 0.0;
+        let cur_in = cur_d >= 0.0;
+
+        if cur_in {
+            if !prev_in && out_len < dst.len() {
+                let denom = prev_d - cur_d;
+                let t = if denom.abs() > 1e-12 { (prev_d / denom).clamp(0.0, 1.0) } else { 0.0 };
+                dst[out_len] = lerp_vertex(&prev, &cur, t);
+                out_len += 1;
+            }
+            if out_len < dst.len() {
+                dst[out_len] = cur;
+                out_len += 1;
+            }
+        } else if prev_in && out_len < dst.len() {
+            let denom = prev_d - cur_d;
+            let t = if denom.abs() > 1e-12 { (prev_d / denom).clamp(0.0, 1.0) } else { 0.0 };
+            dst[out_len] = lerp_vertex(&prev, &cur, t);
+            out_len += 1;
+        }
+
+        prev = cur;
+        prev_d = cur_d;
+    }
+    out_len
+}
+
+/// Clip a clip-space polygon against the near plane (`z + w >= 0`) and `w >= 1e-4`.
+fn clip_poly_near(verts: &[Vertex]) -> ([Vertex; 8], usize) {
+    let mut buf_a = [Vertex::default(); 8];
+    let mut buf_b = [Vertex::default(); 8];
+    let n1 = clip_poly_plane(verts, verts.len(), &mut buf_a, |v| v.z + v.w);
+    if n1 < 3 {
+        return (buf_b, 0);
+    }
+    let n2 = clip_poly_plane(&buf_a, n1, &mut buf_b, |v| v.w - 1e-4);
+    (buf_b, n2)
+}
+
 #[derive(Clone)]
 struct Polygon {
     verts: [Vertex; 4],
@@ -70,6 +141,7 @@ struct Polygon {
 pub struct Gx {
     /// Rendered 256x192 3D framebuffer: 0xAA_RR_GG_BB where AA is 0..31 alpha (0 = transparent).
     pub fb: Box<[u32; 256 * 192]>,
+    depth_buf: Box<[f32; 256 * 192]>,
 
     // Registers
     disp3dcnt: u16,
@@ -108,6 +180,7 @@ pub struct Gx {
     // Vertex / Material / Light state
     cur_color: [f32; 3],
     cur_texcoord: [f32; 2],
+    cur_texcoord_raw: [i16; 2],
     cur_vtx: [i16; 3],
     poly_attr_latched: u32,
     poly_attr_next: u32,
@@ -149,6 +222,7 @@ impl Gx {
     pub fn new() -> Self {
         Self {
             fb: Box::new([0u32; 256 * 192]),
+            depth_buf: Box::new([1.0f32; 256 * 192]),
             disp3dcnt: 0,
             gxstat: 0x0400_0000, // FIFO empty
             clear_color: 0,
@@ -179,6 +253,7 @@ impl Gx {
             param_count: 0,
             cur_color: [1.0, 1.0, 1.0],
             cur_texcoord: [0.0, 0.0],
+            cur_texcoord_raw: [0, 0],
             cur_vtx: [0, 0, 0],
             poly_attr_latched: 0x001F_00C0,
             poly_attr_next: 0x001F_00C0,
@@ -257,46 +332,63 @@ impl Gx {
         }
     }
 
-    pub fn write_io(&mut self, off: u32, val: u32) {
+    pub fn write_io(&mut self, off: u32, val: u32, mask: u32) {
         match off {
             0x060 => {
-                self.disp3dcnt = val as u16;
+                let next = ((self.disp3dcnt as u32) & !mask) | (val & mask);
+                self.disp3dcnt = next as u16;
             }
             0x330..=0x33F => {
                 let idx = ((off - 0x330) >> 1) as usize;
-                if idx + 1 < 8 {
-                    self.edge_color[idx] = val as u16;
-                    self.edge_color[idx + 1] = (val >> 16) as u16;
+                if (mask & 0xFFFF) != 0 && idx < 8 {
+                    let cur = self.edge_color[idx] as u32;
+                    let m = mask & 0xFFFF;
+                    self.edge_color[idx] = ((cur & !m) | (val & m)) as u16;
+                }
+                if (mask & 0xFFFF_0000) != 0 && idx + 1 < 8 {
+                    let cur = self.edge_color[idx + 1] as u32;
+                    let m = (mask >> 16) & 0xFFFF;
+                    self.edge_color[idx + 1] = ((cur & !m) | ((val >> 16) & m)) as u16;
                 }
             }
             0x340 => {
-                self.alpha_test_ref = (val & 0x1F) as u8;
+                if (mask & 0xFF) != 0 {
+                    self.alpha_test_ref = (val & 0x1F) as u8;
+                }
             }
             0x350 => {
-                self.clear_color = val;
+                self.clear_color = (self.clear_color & !mask) | (val & mask);
             }
             0x354 => {
-                self.clear_depth = (val & 0x7FFF) as u16;
+                let next = ((self.clear_depth as u32) & !mask) | (val & mask);
+                self.clear_depth = (next & 0x7FFF) as u16;
             }
             0x358 => {
-                self.fog_color = val;
+                self.fog_color = (self.fog_color & !mask) | (val & mask);
             }
             0x35C => {
-                self.fog_offset = (val & 0x7FFF) as u16;
+                let next = ((self.fog_offset as u32) & !mask) | (val & mask);
+                self.fog_offset = (next & 0x7FFF) as u16;
             }
             0x360..=0x37F => {
                 let idx = (off - 0x360) as usize;
                 for i in 0..4 {
-                    if idx + i < 32 {
+                    if idx + i < 32 && (mask & (0xFF << (i * 8))) != 0 {
                         self.fog_table[idx + i] = ((val >> (i * 8)) & 0x7F) as u8;
                     }
                 }
             }
             0x380..=0x3BF => {
                 let idx = ((off - 0x380) >> 1) as usize;
-                if idx + 1 < 32 {
-                    self.toon_table[idx] = val as u16;
-                    self.toon_table[idx + 1] = (val >> 16) as u16;
+                if (mask & 0xFFFF) != 0 && idx < 32 {
+                    let cur = self.toon_table[idx] as u32;
+                    let m = mask & 0xFFFF;
+                    self.toon_table[idx] = ((cur & !m) | (val & m)) as u16;
+                }
+                if (mask & 0xFFFF_0000) != 0 && idx + 1 < 32 {
+                    let cur = self.toon_table[idx + 1] as u32;
+                    let m = (mask >> 16) & 0xFFFF;
+                    self.toon_table[idx + 1] = ((cur & !m) | ((val >> 16) & m)) as u16;
                 }
             }
             0x400..=0x43F => {
@@ -328,7 +420,8 @@ impl Gx {
             }
             0x600 => {
                 // GXSTAT write: bits 30-31 set IRQ mode, bit 15 clears matrix stack error
-                self.gxstat = (self.gxstat & !0xC000_0000) | (val & 0xC000_0000);
+                let irq_mask = mask & 0xC000_0000;
+                self.gxstat = (self.gxstat & !irq_mask) | (val & irq_mask);
             }
             _ => {}
         }
@@ -626,9 +719,29 @@ impl Gx {
             }
             0x21 => {
                 // NORMAL
-                let nx = sign_extend(p[0] & 0x3FF, 10) as f32 / 512.0;
-                let ny = sign_extend((p[0] >> 10) & 0x3FF, 10) as f32 / 512.0;
-                let nz = sign_extend((p[0] >> 20) & 0x3FF, 10) as f32 / 512.0;
+                let nx_raw = sign_extend(p[0] & 0x3FF, 10);
+                let ny_raw = sign_extend((p[0] >> 10) & 0x3FF, 10);
+                let nz_raw = sign_extend((p[0] >> 20) & 0x3FF, 10);
+
+                // Texture coordinate transform mode 2 (Normal source)
+                if ((self.tex_param >> 30) & 3) == 2 {
+                    let tm = &self.tex_mtx;
+                    let s_tr = (((nx_raw as i64 * tm[0] as i64
+                        + ny_raw as i64 * tm[4] as i64
+                        + nz_raw as i64 * tm[8] as i64)
+                        >> 21)
+                        + self.cur_texcoord_raw[0] as i64) as i16;
+                    let t_tr = (((nx_raw as i64 * tm[1] as i64
+                        + ny_raw as i64 * tm[5] as i64
+                        + nz_raw as i64 * tm[9] as i64)
+                        >> 21)
+                        + self.cur_texcoord_raw[1] as i64) as i16;
+                    self.cur_texcoord = [s_tr as f32 / 16.0, t_tr as f32 / 16.0];
+                }
+
+                let nx = nx_raw as f32 / 512.0;
+                let ny = ny_raw as f32 / 512.0;
+                let nz = nz_raw as f32 / 512.0;
                 // Transform normal by direction matrix
                 let dm = &self.dir_mtx;
                 let tnx = (nx * dm[0] as f32 + ny * dm[4] as f32 + nz * dm[8] as f32) / 4096.0;
@@ -653,9 +766,25 @@ impl Gx {
             }
             0x22 => {
                 // TEXCOORD
-                let s = (p[0] as i16) as f32 / 16.0;
-                let t = ((p[0] >> 16) as i16) as f32 / 16.0;
-                self.cur_texcoord = [s, t];
+                let s_raw = p[0] as i16;
+                let t_raw = (p[0] >> 16) as i16;
+                self.cur_texcoord_raw = [s_raw, t_raw];
+                if ((self.tex_param >> 30) & 3) == 1 {
+                    let tm = &self.tex_mtx;
+                    let s_tr = ((s_raw as i64 * tm[0] as i64
+                        + t_raw as i64 * tm[4] as i64
+                        + tm[8] as i64
+                        + tm[12] as i64)
+                        >> 12) as i16;
+                    let t_tr = ((s_raw as i64 * tm[1] as i64
+                        + t_raw as i64 * tm[5] as i64
+                        + tm[9] as i64
+                        + tm[13] as i64)
+                        >> 12) as i16;
+                    self.cur_texcoord = [s_tr as f32 / 16.0, t_tr as f32 / 16.0];
+                } else {
+                    self.cur_texcoord = [s_raw as f32 / 16.0, t_raw as f32 / 16.0];
+                }
             }
             0x23 => {
                 // VTX_16
@@ -820,6 +949,18 @@ impl Gx {
             return;
         }
         self.ensure_clip_mtx();
+        // Texture coordinate transform mode 3 (Vertex source)
+        if ((self.tex_param >> 30) & 3) == 3 {
+            let tm = &self.tex_mtx;
+            let vx_raw = self.cur_vtx[0] as i64;
+            let vy_raw = self.cur_vtx[1] as i64;
+            let vz_raw = self.cur_vtx[2] as i64;
+            let s_tr = (((vx_raw * tm[0] as i64 + vy_raw * tm[4] as i64 + vz_raw * tm[8] as i64) >> 24)
+                + self.cur_texcoord_raw[0] as i64) as i16;
+            let t_tr = (((vx_raw * tm[1] as i64 + vy_raw * tm[5] as i64 + vz_raw * tm[9] as i64) >> 24)
+                + self.cur_texcoord_raw[1] as i64) as i16;
+            self.cur_texcoord = [s_tr as f32 / 16.0, t_tr as f32 / 16.0];
+        }
         let vx = self.cur_vtx[0] as f32 / 4096.0;
         let vy = self.cur_vtx[1] as f32 / 4096.0;
         let vz = self.cur_vtx[2] as f32 / 4096.0;
@@ -932,19 +1073,15 @@ impl Gx {
         let clear_px = (ca << 24) | (cr << 16) | (cg << 8) | cb;
         self.fb.fill(clear_px);
 
-        let mut depth_buf = vec![1.0f32; 256 * 192];
+        let clear_d = (self.clear_depth as f32 / 32767.0).clamp(0.0, 1.0);
+        self.depth_buf.fill(clear_d);
         let tex_en = (self.disp3dcnt & 1) != 0;
         let alpha_blend_en = (self.disp3dcnt & (1 << 3)) != 0;
         let fog_en = (self.disp3dcnt & (1 << 7)) != 0;
 
         let polys = std::mem::take(&mut self.pending_poly_list);
         for poly in &polys {
-            if poly.count == 3 {
-                self.rasterize_tri(&poly.verts[0], &poly.verts[1], &poly.verts[2], poly, vram, &mut depth_buf, tex_en, alpha_blend_en);
-            } else if poly.count == 4 {
-                self.rasterize_tri(&poly.verts[0], &poly.verts[1], &poly.verts[2], poly, vram, &mut depth_buf, tex_en, alpha_blend_en);
-                self.rasterize_tri(&poly.verts[0], &poly.verts[2], &poly.verts[3], poly, vram, &mut depth_buf, tex_en, alpha_blend_en);
-            }
+            self.rasterize_poly(poly, vram, tex_en, alpha_blend_en);
         }
 
         if fog_en {
@@ -953,7 +1090,7 @@ impl Gx {
             let fb_c = ((((self.fog_color >> 10) & 0x1F) << 3) | (((self.fog_color >> 10) & 0x1F) >> 2)) as f32;
             let fog_off = self.fog_offset as f32 / 32767.0;
             for i in 0..(256 * 192) {
-                let d = depth_buf[i];
+                let d = self.depth_buf[i];
                 if d > fog_off && (self.fb[i] >> 24) > 0 {
                     let t = ((d - fog_off) / (1.0 - fog_off).max(0.001)).clamp(0.0, 1.0);
                     let idx = ((t * 31.0) as usize).min(31);
@@ -969,6 +1106,33 @@ impl Gx {
         }
     }
 
+    fn rasterize_poly(
+        &mut self,
+        poly: &Polygon,
+        vram: &VramBanks<'_>,
+        tex_en: bool,
+        alpha_blend_en: bool,
+    ) {
+        if poly.count < 3 {
+            return;
+        }
+        let (clipped, count) = clip_poly_near(&poly.verts[..poly.count]);
+        if count < 3 {
+            return;
+        }
+        for i in 1..(count - 1) {
+            self.rasterize_tri(
+                &clipped[0],
+                &clipped[i],
+                &clipped[i + 1],
+                poly,
+                vram,
+                tex_en,
+                alpha_blend_en,
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn rasterize_tri(
         &mut self,
@@ -977,7 +1141,6 @@ impl Gx {
         v2: &Vertex,
         poly: &Polygon,
         vram: &VramBanks<'_>,
-        depth_buf: &mut [f32],
         tex_en: bool,
         alpha_blend_en: bool,
     ) {
@@ -1007,10 +1170,11 @@ impl Gx {
         if area.abs() < 0.001 {
             return;
         }
-        if area > 0.0 && !render_front {
+        // Screen Y is inverted relative to NDC Y, so CCW (front-facing) triangles have negative signed area.
+        if area < 0.0 && !render_front {
             return;
         }
-        if area < 0.0 && !render_back {
+        if area > 0.0 && !render_back {
             return;
         }
 
@@ -1022,6 +1186,7 @@ impl Gx {
         let inv_area = 1.0 / area;
         let poly_alpha = ((poly.attr >> 16) & 0x1F) as u8;
         let tex_fmt = (poly.tex_param >> 26) & 7;
+        let alpha_test_en = (self.disp3dcnt & (1 << 2)) != 0;
 
         for py in min_y..=max_y {
             let fy = py as f32 + 0.5;
@@ -1042,10 +1207,10 @@ impl Gx {
                     continue;
                 }
                 if equal_depth {
-                    if z > depth_buf[idx] + 0.0005 {
+                    if z > self.depth_buf[idx] + 0.0005 {
                         continue;
                     }
-                } else if z > depth_buf[idx] {
+                } else if z > self.depth_buf[idx] {
                     continue;
                 }
 
@@ -1070,7 +1235,7 @@ impl Gx {
                     a = ((a as u16 * ta as u16) / 31) as u8;
                 }
 
-                if a == 0 {
+                if a == 0 || (alpha_test_en && a <= self.alpha_test_ref) {
                     continue;
                 }
 
@@ -1091,12 +1256,12 @@ impl Gx {
                     let nb = ((b8 * aa + db * inv) >> 5).min(255);
                     let na = a.max((dst >> 24) as u8) as u32;
                     if translucent_depth_write {
-                        depth_buf[idx] = z;
+                        self.depth_buf[idx] = z;
                     }
                     self.fb[idx] = (na << 24) | (nr << 16) | (ng << 8) | nb;
                 } else {
                     if a == 31 || translucent_depth_write {
-                        depth_buf[idx] = z;
+                        self.depth_buf[idx] = z;
                     }
                     self.fb[idx] = ((a as u32) << 24) | (r8 << 16) | (g8 << 8) | b8;
                 }
@@ -1134,7 +1299,7 @@ fn sample_texture(
     let mut t = v.floor() as i32;
 
     if repeat_s {
-        if flip_s && ((s / w) & 1) != 0 {
+        if flip_s && (s.div_euclid(w) & 1) != 0 {
             s = (w - 1) - (s.rem_euclid(w));
         } else {
             s = s.rem_euclid(w);
@@ -1144,7 +1309,7 @@ fn sample_texture(
     }
 
     if repeat_t {
-        if flip_t && ((t / h) & 1) != 0 {
+        if flip_t && (t.div_euclid(h) & 1) != 0 {
             t = (h - 1) - (t.rem_euclid(h));
         } else {
             t = t.rem_euclid(h);
@@ -1272,5 +1437,72 @@ fn sample_texture(
             (r, g, bl, 31)
         }
         _ => (1.0, 1.0, 1.0, 31),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_vram() -> ([u8; 4], [u8; 9]) {
+        ([0u8; 4], [0u8; 9])
+    }
+
+    #[test]
+    fn test_front_face_culling_renders_ccw_and_culls_cw() {
+        let mut gx = Gx::new();
+        let (buf, cnt) = empty_vram();
+        let vram = VramBanks {
+            a: &buf, b: &buf, c: &buf, d: &buf, e: &buf, f: &buf, g: &buf, h: &buf, i: &buf, cnt,
+        };
+
+        // Render front faces ONLY (bit 7 = 1, bit 6 = 0), alpha = 31
+        let poly_attr_front_only = (31u32 << 16) | (1 << 7);
+        // CCW triangle in NDC covering center (128, 96)
+        let poly = Polygon {
+            verts: [
+                Vertex { x: 0.0, y: 0.5, z: 0.0, w: 1.0, r: 1.0, g: 0.0, b: 0.0, u: 0.0, v: 0.0 },
+                Vertex { x: -0.5, y: -0.5, z: 0.0, w: 1.0, r: 1.0, g: 0.0, b: 0.0, u: 0.0, v: 0.0 },
+                Vertex { x: 0.5, y: -0.5, z: 0.0, w: 1.0, r: 1.0, g: 0.0, b: 0.0, u: 0.0, v: 0.0 },
+                Vertex::default(),
+            ],
+            count: 3,
+            attr: poly_attr_front_only,
+            tex_param: 0,
+            pltt_base: 0,
+            viewport: [0, 0, 255, 191],
+        };
+        gx.pending_poly_list.push(poly);
+        gx.swap_pending = true;
+        gx.swap_buffers_on_vblank(&vram);
+
+        let center = gx.fb[96 * 256 + 128];
+        assert_eq!(center >> 24, 31, "CCW front-facing triangle must be rendered");
+        assert_eq!((center >> 16) & 0xFF, 255);
+    }
+
+    #[test]
+    fn test_near_plane_clipping_keeps_visible_part() {
+        let verts = [
+            Vertex { x: 0.0, y: 0.0, z: -2.0, w: 0.5, r: 1.0, g: 1.0, b: 1.0, u: 0.0, v: 0.0 }, // behind near plane (z+w = -1.5)
+            Vertex { x: -0.5, y: -0.5, z: 0.0, w: 1.0, r: 1.0, g: 1.0, b: 1.0, u: 0.0, v: 0.0 },
+            Vertex { x: 0.5, y: -0.5, z: 0.0, w: 1.0, r: 1.0, g: 1.0, b: 1.0, u: 0.0, v: 0.0 },
+        ];
+        let (clipped, count) = clip_poly_near(&verts);
+        assert_eq!(count, 4, "Triangle with 1 vertex behind near plane should clip to a quad");
+        for v in &clipped[..count] {
+            assert!(v.z + v.w >= -1e-4);
+            assert!(v.w >= 1e-4);
+        }
+    }
+
+    #[test]
+    fn test_masked_write_io_preserves_neighbors() {
+        let mut gx = Gx::new();
+        gx.write_io(0x380, 0x1234_5678, 0xFFFF_FFFF);
+        // Write only high halfword
+        gx.write_io(0x380, 0xABCD_0000, 0xFFFF_0000);
+        assert_eq!(gx.toon_table[0], 0x5678);
+        assert_eq!(gx.toon_table[1], 0xABCD);
     }
 }

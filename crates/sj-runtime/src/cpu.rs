@@ -33,6 +33,7 @@ pub struct Cpu {
     pub cpsr: u32,
     pub cycles: i32,
     pub halted: bool,
+    pub intr_wait_mask: Option<u32>,
     pub is_arm9: bool,
 
     // Banked registers
@@ -70,6 +71,7 @@ impl Cpu {
             cpsr: MODE_SYS | FLAG_I | FLAG_F,
             cycles: 0,
             halted: false,
+            intr_wait_mask: None,
             is_arm9,
             r_usr: [0; 7],
             r_fiq: [0; 7],
@@ -606,18 +608,12 @@ impl Cpu {
             self.switch_mode(MODE_USR);
         }
 
-        let mut new_pc = None;
+        let mut pc_loaded = None;
         for i in 0..16 {
             if (reg_list & (1 << i)) != 0 {
                 let val = bus.read32(self.is_arm9, addr & !3);
                 if i == 15 {
-                    if s {
-                        self.restore_cpsr_from_spsr();
-                    } else if self.is_arm9 {
-                        self.set_thumb((val & 1) != 0);
-                    }
-                    new_pc = Some(if self.is_thumb() { val & !1 } else { val & !3 });
-                    self.r[15] = new_pc.unwrap();
+                    pc_loaded = Some(val);
                 } else {
                     self.r[i] = val;
                 }
@@ -629,11 +625,24 @@ impl Cpu {
             self.switch_mode(saved_mode);
         }
 
+        // Apply base writeback in the current (exception) mode BEFORE restoring CPSR from SPSR.
         if w {
             let rn_in_list = (reg_list & (1 << rn)) != 0;
             if !rn_in_list || (self.is_arm9 && count == 1) {
                 self.r[rn] = final_base;
             }
+        }
+
+        let mut new_pc = None;
+        if let Some(val) = pc_loaded {
+            if s {
+                self.restore_cpsr_from_spsr();
+            } else if self.is_arm9 {
+                self.set_thumb((val & 1) != 0);
+            }
+            let target = if self.is_thumb() { val & !1 } else { val & !3 };
+            self.r[15] = target;
+            new_pc = Some(target);
         }
         new_pc
     }
@@ -699,13 +708,22 @@ impl Cpu {
         }
     }
 
-    pub fn cp15_mcr(&mut self, crn: u8, crm: u8, _op1: u8, op2: u8, val: u32) {
+    pub fn cp15_mcr(&mut self, bus: &mut Bus, crn: u8, crm: u8, _op1: u8, op2: u8, val: u32) {
         match (crn, crm, op2) {
             (1, 0, 0) => {
                 self.cp15_control = val;
                 self.high_vectors = (val & (1 << 13)) != 0;
                 self.dtcm_enabled = (val & (1 << 16)) != 0;
                 self.itcm_enabled = (val & (1 << 18)) != 0;
+                if self.is_arm9 {
+                    bus.sync_tcm(
+                        self.dtcm_base,
+                        self.dtcm_size,
+                        self.itcm_size,
+                        self.dtcm_enabled,
+                        self.itcm_enabled,
+                    );
+                }
             }
             (7, 0, 4) | (7, 8, 2) => {
                 // Wait for interrupt
@@ -715,10 +733,28 @@ impl Cpu {
                 self.dtcm_base = val & 0xFFFF_F000;
                 let vsize = (val >> 1) & 0x1F;
                 self.dtcm_size = if vsize >= 3 { 512u32 << vsize } else { 0x4000 };
+                if self.is_arm9 {
+                    bus.sync_tcm(
+                        self.dtcm_base,
+                        self.dtcm_size,
+                        self.itcm_size,
+                        self.dtcm_enabled,
+                        self.itcm_enabled,
+                    );
+                }
             }
             (9, 1, 1) => {
                 let vsize = (val >> 1) & 0x1F;
                 self.itcm_size = if vsize >= 3 { 512u32 << vsize } else { 0x8000 };
+                if self.is_arm9 {
+                    bus.sync_tcm(
+                        self.dtcm_base,
+                        self.dtcm_size,
+                        self.itcm_size,
+                        self.dtcm_enabled,
+                        self.itcm_enabled,
+                    );
+                }
             }
             _ => {}
         }
@@ -800,5 +836,45 @@ impl Cpu {
         self.restore_cpsr_from_spsr();
         let target = lr.wrapping_sub(4);
         self.r[15] = if self.is_thumb() { target & !1 } else { target & !3 };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sj_nds::NdsRom;
+
+    fn dummy_bus() -> Bus {
+        let mut raw = vec![0u8; 0x1000];
+        raw[0x28..0x2C].copy_from_slice(&0x0200_0000u32.to_le_bytes());
+        raw[0x38..0x3C].copy_from_slice(&0x0238_0000u32.to_le_bytes());
+        let rom = NdsRom::from_bytes(raw).unwrap();
+        Bus::new(&rom, None)
+    }
+
+    #[test]
+    fn test_ldm_s_bit_writeback_updates_exception_sp() {
+        let mut bus = dummy_bus();
+        let mut cpu = Cpu::new(true);
+        let usr_sp = 0x0200_3000;
+        let irq_sp = 0x0200_4000;
+        cpu.r[13] = usr_sp;
+        cpu.cpsr = MODE_SYS;
+
+        cpu.switch_mode(MODE_IRQ);
+        cpu.spsr_irq = MODE_SYS;
+        cpu.r[13] = irq_sp;
+
+        // Stack frame: r0 = 0xCAFEBABE, pc = 0x0200_0804
+        bus.write32(true, irq_sp, 0xCAFE_BABE);
+        bus.write32(true, irq_sp + 4, 0x0200_0804);
+
+        // LDMFD sp!, {r0, pc}^
+        let next = cpu.ldm(&mut bus, irq_sp, (1 << 0) | (1 << 15), false, true, true, true, 13);
+        assert_eq!(next, Some(0x0200_0804));
+        assert_eq!(cpu.mode(), MODE_SYS);
+        assert_eq!(cpu.r[0], 0xCAFE_BABE);
+        assert_eq!(cpu.r[13], usr_sp, "SYS SP must not be overwritten by IRQ SP writeback");
+        assert_eq!(cpu.r_irq[0], irq_sp + 8, "IRQ SP must receive writeback");
     }
 }

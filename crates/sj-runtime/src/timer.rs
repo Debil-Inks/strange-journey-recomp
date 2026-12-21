@@ -92,19 +92,19 @@ impl Timers {
                 continue;
             }
 
-            let mut overflows = 0u32;
-            let mut rem = ticks;
-            while rem > 0 {
-                let to_overflow = (0x10000u32) - (ch.counter as u32);
-                if rem >= to_overflow {
-                    rem -= to_overflow;
-                    ch.counter = ch.reload;
-                    overflows += 1;
-                } else {
-                    ch.counter = ch.counter.wrapping_add(rem as u16);
-                    rem = 0;
-                }
-            }
+            let to_first = 0x10000u64 - (ch.counter as u64);
+            let ticks64 = ticks as u64;
+            let overflows = if ticks64 < to_first {
+                ch.counter = ch.counter.wrapping_add(ticks as u16);
+                0u32
+            } else {
+                let after_first = ticks64 - to_first;
+                let period = (0x10000u64 - (ch.reload as u64)).max(1);
+                let extra = after_first / period;
+                let rem = after_first % period;
+                ch.counter = ch.reload.wrapping_add(rem as u16);
+                (1 + extra) as u32
+            };
 
             if overflows > 0 && ch.irq_enabled() {
                 irqs |= 1 << (3 + i);
@@ -113,5 +113,28 @@ impl Timers {
         }
 
         irqs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_timer_o1_step_and_cascade() {
+        let mut timers = Timers::new();
+        // Timer 0: reload=0xFFFE (period 2), prescaler=1, IRQ enabled, enabled
+        timers.write_reload(0, 0xFFFE);
+        timers.write_cnt(0, (1 << 7) | (1 << 6));
+        // Timer 1: reload=0xFFFD (period 3), cascade, IRQ enabled, enabled
+        timers.write_reload(1, 0xFFFD);
+        timers.write_cnt(1, (1 << 7) | (1 << 6) | (1 << 2));
+
+        // 7 cycles -> Timer 0 overflows 3 times (at 2, 4, 6), counter = 0xFFFF
+        // Timer 1 receives 3 ticks -> overflows 1 time (at 3), counter = 0xFFFD
+        let irqs = timers.step(7);
+        assert_eq!(irqs, (1 << 3) | (1 << 4));
+        assert_eq!(timers.read_counter(0), 0xFFFF);
+        assert_eq!(timers.read_counter(1), 0xFFFD);
     }
 }

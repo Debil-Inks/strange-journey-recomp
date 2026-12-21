@@ -110,6 +110,10 @@ impl Emulator {
         self.bus.spu.peak_sample
     }
 
+    pub fn flush_save(&mut self) {
+        self.bus.card.flush_save();
+    }
+
     pub fn step_frame(&mut self) -> Result<(), String> {
         let mut spu_acc: u32 = 0;
         for y in 0..SCANLINES_PER_FRAME {
@@ -193,6 +197,10 @@ impl Emulator {
             let main_ram = &self.bus.main_ram;
             let arm7_wram = &self.bus.arm7_wram;
             let shared_wram = &self.bus.shared_wram;
+            let vram_c = &self.bus.vram_c;
+            let vram_d = &self.bus.vram_d;
+            let vramcnt_c = self.bus.vramcnt[2];
+            let vramcnt_d = self.bus.vramcnt[3];
             let wramcnt = self.bus.wramcnt;
             self.bus.spu.tick_samples(n_samples, |addr| match addr >> 24 {
                 0x02 => main_ram[(addr & 0x003F_FFFF) as usize],
@@ -208,11 +216,31 @@ impl Emulator {
                         }
                     }
                 }
+                0x06 => {
+                    let off = addr & 0x3_FFFF;
+                    let mut val = 0u8;
+                    if (vramcnt_c & 0x87) == 0x82 {
+                        let base = (((vramcnt_c >> 3) & 1) as u32) * 0x20000;
+                        if off >= base && off < base + 0x20000 {
+                            val |= vram_c[(off - base) as usize];
+                        }
+                    }
+                    if (vramcnt_d & 0x87) == 0x82 {
+                        let base = (((vramcnt_d >> 3) & 1) as u32) * 0x20000;
+                        if off >= base && off < base + 0x20000 {
+                            val |= vram_d[(off - base) as usize];
+                        }
+                    }
+                    val
+                }
                 _ => 0,
             });
         }
 
         self.frame_count += 1;
+        if self.frame_count % 60 == 0 {
+            self.bus.card.flush_save();
+        }
         Ok(())
     }
 
@@ -234,15 +262,21 @@ impl Emulator {
         let cap_src = (cap >> 29) & 3;
         let eva = (cap & 0x1F).min(16) as u32;
         let evb = ((cap >> 8) & 0x1F).min(16) as u32;
-        let dispcnt_a = self.bus.ppu.read_io(0, 0);
-        let src_b_bank_idx = ((dispcnt_a >> 18) & 3) as usize;
-        let src_b_copy = match src_b_bank_idx {
-            0 => &self.bus.vram_a,
-            1 => &self.bus.vram_b,
-            2 => &self.bus.vram_c,
-            _ => &self.bus.vram_d,
-        }
-        .clone();
+        let src_b_copy = if cap_src != 0 {
+            let dispcnt_a = self.bus.ppu.read_io(0, 0);
+            let src_b_bank_idx = ((dispcnt_a >> 18) & 3) as usize;
+            Some(
+                match src_b_bank_idx {
+                    0 => &self.bus.vram_a,
+                    1 => &self.bus.vram_b,
+                    2 => &self.bus.vram_c,
+                    _ => &self.bus.vram_d,
+                }
+                .clone(),
+            )
+        } else {
+            None
+        };
         let src_fb: &[u32; 256 * 192] = if src_a_is_3d {
             &self.bus.gx.fb
         } else {
@@ -265,16 +299,18 @@ impl Emulator {
                         0x8000 | r | (g << 5) | (b << 10)
                     }
                     1 => {
+                        let src_b = src_b_copy.as_deref().unwrap();
                         let roff = (read_ofs + (y * w + x) * 2) & 0x1_FFFE;
-                        u16::from_le_bytes([src_b_copy[roff], src_b_copy[roff + 1]]) | 0x8000
+                        u16::from_le_bytes([src_b[roff], src_b[roff + 1]]) | 0x8000
                     }
                     _ => {
+                        let src_b = src_b_copy.as_deref().unwrap();
                         let p = src_fb[y * 256 + x];
                         let ar = (p >> 19) & 0x1F;
                         let ag = (p >> 11) & 0x1F;
                         let ab = (p >> 3) & 0x1F;
                         let roff = (read_ofs + (y * w + x) * 2) & 0x1_FFFE;
-                        let b15 = u16::from_le_bytes([src_b_copy[roff], src_b_copy[roff + 1]]);
+                        let b15 = u16::from_le_bytes([src_b[roff], src_b[roff + 1]]);
                         let br = (b15 & 0x1F) as u32;
                         let bg = ((b15 >> 5) & 0x1F) as u32;
                         let bb = ((b15 >> 10) & 0x1F) as u32;
@@ -384,6 +420,26 @@ impl Emulator {
                 continue;
             }
 
+            // Re-check IntrWait / VBlankIntrWait condition when returning from an IRQ
+            if cpu.mode() != crate::cpu::MODE_IRQ {
+                if let Some(wait_mask) = cpu.intr_wait_mask {
+                    let flags_addr = if is_arm9 {
+                        cpu.dtcm_base.wrapping_add(0x3FF8)
+                    } else {
+                        0x0380_FFF8
+                    };
+                    let cur = self.bus.read32(is_arm9, flags_addr);
+                    if (cur & wait_mask) != 0 {
+                        self.bus.write32(is_arm9, flags_addr, cur & !wait_mask);
+                        cpu.intr_wait_mask = None;
+                    } else {
+                        cpu.halted = true;
+                        cpu.cycles = 0;
+                        break;
+                    }
+                }
+            }
+
             cpu.record_pc(pc);
             let func_opt = if is_arm9 {
                 (self.dispatch_arm9)(pc, self.bus.active_ov9)
@@ -392,7 +448,7 @@ impl Emulator {
             };
 
             let Some(func) = func_opt else {
-                if is_arm9 && std::env::var_os("SJ_TRACE").is_some() {
+                if is_arm9 && crate::trace_enabled() {
                     let mut words = [0u32; 8];
                     for (i, w) in words.iter_mut().enumerate() {
                         *w = self.bus.read32(true, pc.wrapping_add((i * 4) as u32));
@@ -433,13 +489,6 @@ impl Emulator {
 
             let prev_cycles = cpu.cycles;
             let action = func(cpu, &mut self.bus, pc);
-            if is_arm9 {
-                self.bus.dtcm_base = cpu.dtcm_base;
-                self.bus.dtcm_size = cpu.dtcm_size;
-                self.bus.itcm_size = cpu.itcm_size;
-                self.bus.dtcm_enabled = cpu.dtcm_enabled;
-                self.bus.itcm_enabled = cpu.itcm_enabled;
-            }
             match action {
                 DispatchAction::Jump(next_pc) => {
                     if next_pc == pc && cpu.cycles == prev_cycles {
@@ -458,7 +507,9 @@ impl Emulator {
                 }
                 DispatchAction::Yield(next_pc) => {
                     cpu.r[15] = next_pc;
-                    break;
+                    if cpu.cycles <= 0 || (cpu.halted && !self.bus.irq_pending(is_arm9)) {
+                        break;
+                    }
                 }
                 DispatchAction::Uncompiled(bad_pc) => {
                     return Err(format!(

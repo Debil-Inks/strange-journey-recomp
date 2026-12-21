@@ -154,6 +154,12 @@ impl Rtc {
 
     fn handle_command(&mut self) {
         // Command format: 0110 CCC R (MSB first)
+        if (self.cmd & 0xF0) != 0x60 {
+            self.reading = false;
+            self.data_idx = 0;
+            self.data_len = 0;
+            return;
+        }
         let reg_id = (self.cmd >> 1) & 7;
         self.reading = (self.cmd & 1) != 0;
         self.data_idx = 0;
@@ -188,11 +194,63 @@ impl Rtc {
     }
 
     fn handle_write_byte(&mut self, byte: u8) {
+        if (self.cmd & 0xF0) != 0x60 {
+            return;
+        }
         let reg_id = (self.cmd >> 1) & 7;
         match reg_id {
-            0 => self.status1 = byte & 0x0E,
+            0 => {
+                if (byte & 0x01) != 0 {
+                    // RESET bit restores power-on defaults
+                    self.status1 = 0x02;
+                    self.status2 = 0x00;
+                } else {
+                    self.status1 = byte & 0x0E;
+                }
+            }
             1 => self.status2 = byte,
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn send_byte_msb(rtc: &mut Rtc, byte: u8) {
+        for bit in (0..8).rev() {
+            let b = (byte >> bit) & 1;
+            rtc.write(0x14 | b); // CS=1, SCK=0, SIO_OUT=1
+            rtc.write(0x16 | b); // CS=1, SCK=1, SIO_OUT=1
+        }
+    }
+
+    fn send_byte_lsb(rtc: &mut Rtc, byte: u8) {
+        for bit in 0..8 {
+            let b = (byte >> bit) & 1;
+            rtc.write(0x14 | b);
+            rtc.write(0x16 | b);
+        }
+    }
+
+    #[test]
+    fn test_rtc_prefix_validation_and_reset() {
+        let mut rtc = Rtc::new();
+        rtc.status2 = 0xAA;
+
+        // Invalid prefix 0x00 should be ignored
+        rtc.write(0x00);
+        rtc.write(0x04);
+        send_byte_msb(&mut rtc, 0x01);
+        assert_eq!(rtc.data_len, 0);
+
+        // Write Status1 with RESET bit (0x01) -> resets status2 to 0
+        rtc.write(0x00);
+        rtc.write(0x04);
+        send_byte_msb(&mut rtc, 0x60); // write reg 0
+        send_byte_lsb(&mut rtc, 0x01); // RESET=1
+        assert_eq!(rtc.status1, 0x02);
+        assert_eq!(rtc.status2, 0x00);
     }
 }

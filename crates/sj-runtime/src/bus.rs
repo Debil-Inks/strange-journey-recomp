@@ -305,6 +305,14 @@ impl<'a> VramBanks<'a> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct OverlayMeta {
+    pub id: u32,
+    pub sig_ram_off: usize,
+    pub sig: [u8; 8],
+    pub sig_len: usize,
+}
+
 pub struct Bus {
     // RAM
     pub main_ram: Vec<u8>,   // 4MB
@@ -358,7 +366,9 @@ pub struct Bus {
     // Active ARM9 overlay tracking
     pub active_ov9: Option<u32>,
     pub ov9_ram_addr: u32,
-    pub ov9_sigs: Vec<[u8; 4]>,
+    pub ov9_meta: Vec<OverlayMeta>,
+    pub ov9_watch_start: usize,
+    pub ov9_watch_end: usize,
 
     // Peripherals
     pub ipc: Ipc,
@@ -420,18 +430,81 @@ impl Bus {
             postflg9: 1,
             postflg7: 1,
             active_ov9: None,
-            ov9_ram_addr: 0x0217_6EA0,
-            ov9_sigs: rom
+            ov9_ram_addr: rom
                 .arm9_overlays
-                .iter()
-                .map(|ov| {
-                    let mut sig = [0u8; 4];
-                    if ov.data.len() >= 4 {
-                        sig.copy_from_slice(&ov.data[..4]);
-                    }
-                    sig
-                })
-                .collect(),
+                .first()
+                .map(|ov| ov.ram_addr)
+                .unwrap_or(0x0217_6EA0),
+            ov9_meta: {
+                let min_ov_len = rom
+                    .arm9_overlays
+                    .iter()
+                    .map(|ov| ov.data.len())
+                    .min()
+                    .unwrap_or(0);
+                let rel_sig_off = if min_ov_len >= 0x38 {
+                    (min_ov_len - 0x34) & !3
+                } else {
+                    0
+                };
+                rom.arm9_overlays
+                    .iter()
+                    .map(|ov| {
+                        let mut sig = [0u8; 8];
+                        let sig_len = ov.data.len().saturating_sub(rel_sig_off).min(8);
+                        if sig_len > 0 {
+                            sig[..sig_len].copy_from_slice(&ov.data[rel_sig_off..rel_sig_off + sig_len]);
+                        }
+                        OverlayMeta {
+                            id: ov.id,
+                            sig_ram_off: ((ov.ram_addr & 0x003F_FFFF) as usize) + rel_sig_off,
+                            sig,
+                            sig_len,
+                        }
+                    })
+                    .collect()
+            },
+            ov9_watch_start: {
+                let min_ov_len = rom
+                    .arm9_overlays
+                    .iter()
+                    .map(|ov| ov.data.len())
+                    .min()
+                    .unwrap_or(0);
+                let rel_sig_off = if min_ov_len >= 0x38 {
+                    (min_ov_len - 0x34) & !3
+                } else {
+                    0
+                };
+                rom.arm9_overlays
+                    .iter()
+                    .map(|ov| ((ov.ram_addr & 0x003F_FFFF) as usize) + rel_sig_off)
+                    .min()
+                    .unwrap_or(usize::MAX)
+            },
+            ov9_watch_end: {
+                let min_ov_len = rom
+                    .arm9_overlays
+                    .iter()
+                    .map(|ov| ov.data.len())
+                    .min()
+                    .unwrap_or(0);
+                let rel_sig_off = if min_ov_len >= 0x38 {
+                    (min_ov_len - 0x34) & !3
+                } else {
+                    0
+                };
+                rom.arm9_overlays
+                    .iter()
+                    .map(|ov| {
+                        let sig_len = ov.data.len().saturating_sub(rel_sig_off).min(8);
+                        ((ov.ram_addr & 0x003F_FFFF) as usize)
+                            .saturating_add(rel_sig_off)
+                            .saturating_add(sig_len)
+                    })
+                    .max()
+                    .unwrap_or(0)
+            },
             ipc: Ipc::new(),
             dma9: DmaController::new(),
             dma7: DmaController::new(),
@@ -516,17 +589,40 @@ impl Bus {
     }
 
     #[inline]
+    pub fn sync_tcm(
+        &mut self,
+        dtcm_base: u32,
+        dtcm_size: u32,
+        itcm_size: u32,
+        dtcm_enabled: bool,
+        itcm_enabled: bool,
+    ) {
+        self.dtcm_base = dtcm_base;
+        self.dtcm_size = dtcm_size;
+        self.itcm_size = itcm_size;
+        self.dtcm_enabled = dtcm_enabled;
+        self.itcm_enabled = itcm_enabled;
+    }
+
+    #[inline]
     fn update_active_ov9(&mut self) {
-        let base = (self.ov9_ram_addr & 0x003F_FFFF) as usize;
-        if base + 4 > self.main_ram.len() {
-            return;
+        self.active_ov9 = self.ov9_meta.iter().find_map(|m| {
+            if m.sig_len > 0
+                && m.sig_ram_off + m.sig_len <= self.main_ram.len()
+                && self.main_ram[m.sig_ram_off..m.sig_ram_off + m.sig_len] == m.sig[..m.sig_len]
+            {
+                Some(m.id)
+            } else {
+                None
+            }
+        });
+    }
+
+    #[inline]
+    fn check_ov9_write(&mut self, main_ram_off: usize, len: usize) {
+        if main_ram_off < self.ov9_watch_end && main_ram_off.saturating_add(len) > self.ov9_watch_start {
+            self.update_active_ov9();
         }
-        let sig = &self.main_ram[base..base + 4];
-        self.active_ov9 = self
-            .ov9_sigs
-            .iter()
-            .position(|s| s.as_slice() == sig)
-            .map(|i| i as u32);
     }
 
     pub fn irq_pending(&self, is_arm9: bool) -> bool {
@@ -570,14 +666,51 @@ impl Bus {
         }
     }
 
+    #[inline]
+    fn read_le16(slice: &[u8], off: usize) -> u16 {
+        u16::from_le_bytes([slice[off], slice[off + 1]])
+    }
+
+    #[inline]
+    fn read_le32(slice: &[u8], off: usize) -> u32 {
+        u32::from_le_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]])
+    }
+
+    #[inline]
+    fn write_le16(slice: &mut [u8], off: usize, val: u16) {
+        let b = val.to_le_bytes();
+        slice[off] = b[0];
+        slice[off + 1] = b[1];
+    }
+
+    #[inline]
+    fn write_le32(slice: &mut [u8], off: usize, val: u32) {
+        slice[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
     pub fn read16(&mut self, is_arm9: bool, addr: u32) -> u16 {
         let addr = addr & !1;
-        if (addr >> 24) == 0x04 {
-            return self.read_io16(is_arm9, addr);
+        if is_arm9 {
+            if self.itcm_enabled && addr < self.itcm_size {
+                return Self::read_le16(&self.itcm, (addr & 0x7FFE) as usize);
+            }
+            if self.dtcm_enabled && addr >= self.dtcm_base && addr < self.dtcm_base.wrapping_add(self.dtcm_size) {
+                return Self::read_le16(&self.dtcm, ((addr - self.dtcm_base) & 0x3FFE) as usize);
+            }
         }
-        let lo = self.read8(is_arm9, addr) as u16;
-        let hi = self.read8(is_arm9, addr.wrapping_add(1)) as u16;
-        lo | (hi << 8)
+        match addr >> 24 {
+            0x02 => Self::read_le16(&self.main_ram, (addr & 0x003F_FFFE) as usize),
+            0x03 => self.read_wram16(is_arm9, addr),
+            0x04 => self.read_io16(is_arm9, addr),
+            0x05 => Self::read_le16(&self.palette[..], (addr & 0x7FE) as usize),
+            0x06 => {
+                let lo = self.read_vram8(is_arm9, addr) as u16;
+                let hi = self.read_vram8(is_arm9, addr.wrapping_add(1)) as u16;
+                lo | (hi << 8)
+            }
+            0x07 => Self::read_le16(&self.oam[..], (addr & 0x7FE) as usize),
+            _ => 0,
+        }
     }
 
     pub fn read32_rot(&mut self, is_arm9: bool, addr: u32) -> u32 {
@@ -587,14 +720,29 @@ impl Bus {
 
     pub fn read32(&mut self, is_arm9: bool, addr: u32) -> u32 {
         let addr = addr & !3;
-        if (addr >> 24) == 0x04 {
-            return self.read_io32(is_arm9, addr);
+        if is_arm9 {
+            if self.itcm_enabled && addr < self.itcm_size {
+                return Self::read_le32(&self.itcm, (addr & 0x7FFC) as usize);
+            }
+            if self.dtcm_enabled && addr >= self.dtcm_base && addr < self.dtcm_base.wrapping_add(self.dtcm_size) {
+                return Self::read_le32(&self.dtcm, ((addr - self.dtcm_base) & 0x3FFC) as usize);
+            }
         }
-        let b0 = self.read8(is_arm9, addr) as u32;
-        let b1 = self.read8(is_arm9, addr.wrapping_add(1)) as u32;
-        let b2 = self.read8(is_arm9, addr.wrapping_add(2)) as u32;
-        let b3 = self.read8(is_arm9, addr.wrapping_add(3)) as u32;
-        b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+        match addr >> 24 {
+            0x02 => Self::read_le32(&self.main_ram, (addr & 0x003F_FFFC) as usize),
+            0x03 => self.read_wram32(is_arm9, addr),
+            0x04 => self.read_io32(is_arm9, addr),
+            0x05 => Self::read_le32(&self.palette[..], (addr & 0x7FC) as usize),
+            0x06 => {
+                let b0 = self.read_vram8(is_arm9, addr) as u32;
+                let b1 = self.read_vram8(is_arm9, addr.wrapping_add(1)) as u32;
+                let b2 = self.read_vram8(is_arm9, addr.wrapping_add(2)) as u32;
+                let b3 = self.read_vram8(is_arm9, addr.wrapping_add(3)) as u32;
+                b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+            }
+            0x07 => Self::read_le32(&self.oam[..], (addr & 0x7FC) as usize),
+            _ => 0,
+        }
     }
 
     // ---- Memory Writes ----
@@ -612,23 +760,20 @@ impl Bus {
         }
         match addr >> 24 {
             0x02 => {
-                self.main_ram[(addr & 0x003F_FFFF) as usize] = val;
-                if addr >= self.ov9_ram_addr && addr < self.ov9_ram_addr + 4 {
-                    self.update_active_ov9();
-                }
+                let off = (addr & 0x003F_FFFF) as usize;
+                self.main_ram[off] = val;
+                self.check_ov9_write(off, 1);
             }
             0x03 => self.write_wram8(is_arm9, addr, val),
             0x04 => self.write_io8(is_arm9, addr, val),
-            0x05 => {
-                // 8-bit writes to palette write to both bytes of halfword
-                let off = (addr & 0x7FE) as usize;
-                self.palette[off] = val;
-                self.palette[off + 1] = val;
+            0x05 | 0x07 => {
+                // NDS hardware ignores 8-bit CPU writes to Palette RAM and OAM
             }
-            0x06 => self.write_vram8(is_arm9, addr, val),
-            0x07 => {
-                let off = (addr & 0x7FF) as usize;
-                self.oam[off] = val;
+            0x06 => {
+                // NDS hardware ignores 8-bit ARM9 writes to VRAM; ARM7 VRAM C/D supports 8-bit writes
+                if !is_arm9 {
+                    self.write_vram8(false, addr, val);
+                }
             }
             _ => {}
         }
@@ -636,35 +781,63 @@ impl Bus {
 
     pub fn write16(&mut self, is_arm9: bool, addr: u32, val: u16) {
         let addr = addr & !1;
-        if (addr >> 24) == 0x04 {
-            self.write_io16(is_arm9, addr, val);
-            return;
+        if is_arm9 {
+            if self.itcm_enabled && addr < self.itcm_size {
+                Self::write_le16(&mut self.itcm, (addr & 0x7FFE) as usize, val);
+                return;
+            }
+            if self.dtcm_enabled && addr >= self.dtcm_base && addr < self.dtcm_base.wrapping_add(self.dtcm_size) {
+                Self::write_le16(&mut self.dtcm, ((addr - self.dtcm_base) & 0x3FFE) as usize, val);
+                return;
+            }
         }
-        if (addr >> 24) == 0x05 {
-            let off = (addr & 0x7FE) as usize;
-            self.palette[off] = val as u8;
-            self.palette[off + 1] = (val >> 8) as u8;
-            return;
+        match addr >> 24 {
+            0x02 => {
+                let off = (addr & 0x003F_FFFE) as usize;
+                Self::write_le16(&mut self.main_ram, off, val);
+                self.check_ov9_write(off, 2);
+            }
+            0x03 => self.write_wram16(is_arm9, addr, val),
+            0x04 => self.write_io16(is_arm9, addr, val),
+            0x05 => Self::write_le16(&mut self.palette[..], (addr & 0x7FE) as usize, val),
+            0x06 => {
+                self.write_vram8(is_arm9, addr, val as u8);
+                self.write_vram8(is_arm9, addr.wrapping_add(1), (val >> 8) as u8);
+            }
+            0x07 => Self::write_le16(&mut self.oam[..], (addr & 0x7FE) as usize, val),
+            _ => {}
         }
-        self.write8(is_arm9, addr, val as u8);
-        self.write8(is_arm9, addr.wrapping_add(1), (val >> 8) as u8);
     }
 
     pub fn write32(&mut self, is_arm9: bool, addr: u32, val: u32) {
         let addr = addr & !3;
-        if (addr >> 24) == 0x04 {
-            self.write_io32(is_arm9, addr, val);
-            return;
+        if is_arm9 {
+            if self.itcm_enabled && addr < self.itcm_size {
+                Self::write_le32(&mut self.itcm, (addr & 0x7FFC) as usize, val);
+                return;
+            }
+            if self.dtcm_enabled && addr >= self.dtcm_base && addr < self.dtcm_base.wrapping_add(self.dtcm_size) {
+                Self::write_le32(&mut self.dtcm, ((addr - self.dtcm_base) & 0x3FFC) as usize, val);
+                return;
+            }
         }
-        if (addr >> 24) == 0x05 {
-            let off = (addr & 0x7FC) as usize;
-            let bytes = val.to_le_bytes();
-            self.palette[off..off + 4].copy_from_slice(&bytes);
-            return;
-        }
-        let bytes = val.to_le_bytes();
-        for (i, &b) in bytes.iter().enumerate() {
-            self.write8(is_arm9, addr.wrapping_add(i as u32), b);
+        match addr >> 24 {
+            0x02 => {
+                let off = (addr & 0x003F_FFFC) as usize;
+                Self::write_le32(&mut self.main_ram, off, val);
+                self.check_ov9_write(off, 4);
+            }
+            0x03 => self.write_wram32(is_arm9, addr, val),
+            0x04 => self.write_io32(is_arm9, addr, val),
+            0x05 => Self::write_le32(&mut self.palette[..], (addr & 0x7FC) as usize, val),
+            0x06 => {
+                let bytes = val.to_le_bytes();
+                for (i, &b) in bytes.iter().enumerate() {
+                    self.write_vram8(is_arm9, addr.wrapping_add(i as u32), b);
+                }
+            }
+            0x07 => Self::write_le32(&mut self.oam[..], (addr & 0x7FC) as usize, val),
+            _ => {}
         }
     }
 
@@ -707,6 +880,90 @@ impl Bus {
                 1 => self.shared_wram[(addr & 0x3FFF) as usize] = val,
                 2 => self.shared_wram[(0x4000 + (addr & 0x3FFF)) as usize] = val,
                 3 => self.shared_wram[(addr & 0x7FFF) as usize] = val,
+                _ => {}
+            }
+        }
+    }
+
+    fn read_wram16(&self, is_arm9: bool, addr: u32) -> u16 {
+        if is_arm9 {
+            match self.wramcnt & 3 {
+                0 => Self::read_le16(&self.shared_wram, (addr & 0x7FFE) as usize),
+                1 => Self::read_le16(&self.shared_wram, (0x4000 + (addr & 0x3FFE)) as usize),
+                2 => Self::read_le16(&self.shared_wram, (addr & 0x3FFE) as usize),
+                _ => 0,
+            }
+        } else if addr >= 0x0380_0000 {
+            Self::read_le16(&self.arm7_wram, (addr & 0xFFFE) as usize)
+        } else {
+            match self.wramcnt & 3 {
+                0 => Self::read_le16(&self.arm7_wram, (addr & 0xFFFE) as usize),
+                1 => Self::read_le16(&self.shared_wram, (addr & 0x3FFE) as usize),
+                2 => Self::read_le16(&self.shared_wram, (0x4000 + (addr & 0x3FFE)) as usize),
+                3 => Self::read_le16(&self.shared_wram, (addr & 0x7FFE) as usize),
+                _ => 0,
+            }
+        }
+    }
+
+    fn read_wram32(&self, is_arm9: bool, addr: u32) -> u32 {
+        if is_arm9 {
+            match self.wramcnt & 3 {
+                0 => Self::read_le32(&self.shared_wram, (addr & 0x7FFC) as usize),
+                1 => Self::read_le32(&self.shared_wram, (0x4000 + (addr & 0x3FFC)) as usize),
+                2 => Self::read_le32(&self.shared_wram, (addr & 0x3FFC) as usize),
+                _ => 0,
+            }
+        } else if addr >= 0x0380_0000 {
+            Self::read_le32(&self.arm7_wram, (addr & 0xFFFC) as usize)
+        } else {
+            match self.wramcnt & 3 {
+                0 => Self::read_le32(&self.arm7_wram, (addr & 0xFFFC) as usize),
+                1 => Self::read_le32(&self.shared_wram, (addr & 0x3FFC) as usize),
+                2 => Self::read_le32(&self.shared_wram, (0x4000 + (addr & 0x3FFC)) as usize),
+                3 => Self::read_le32(&self.shared_wram, (addr & 0x7FFC) as usize),
+                _ => 0,
+            }
+        }
+    }
+
+    fn write_wram16(&mut self, is_arm9: bool, addr: u32, val: u16) {
+        if is_arm9 {
+            match self.wramcnt & 3 {
+                0 => Self::write_le16(&mut self.shared_wram, (addr & 0x7FFE) as usize, val),
+                1 => Self::write_le16(&mut self.shared_wram, (0x4000 + (addr & 0x3FFE)) as usize, val),
+                2 => Self::write_le16(&mut self.shared_wram, (addr & 0x3FFE) as usize, val),
+                _ => {}
+            }
+        } else if addr >= 0x0380_0000 {
+            Self::write_le16(&mut self.arm7_wram, (addr & 0xFFFE) as usize, val);
+        } else {
+            match self.wramcnt & 3 {
+                0 => Self::write_le16(&mut self.arm7_wram, (addr & 0xFFFE) as usize, val),
+                1 => Self::write_le16(&mut self.shared_wram, (addr & 0x3FFE) as usize, val),
+                2 => Self::write_le16(&mut self.shared_wram, (0x4000 + (addr & 0x3FFE)) as usize, val),
+                3 => Self::write_le16(&mut self.shared_wram, (addr & 0x7FFE) as usize, val),
+                _ => {}
+            }
+        }
+    }
+
+    fn write_wram32(&mut self, is_arm9: bool, addr: u32, val: u32) {
+        if is_arm9 {
+            match self.wramcnt & 3 {
+                0 => Self::write_le32(&mut self.shared_wram, (addr & 0x7FFC) as usize, val),
+                1 => Self::write_le32(&mut self.shared_wram, (0x4000 + (addr & 0x3FFC)) as usize, val),
+                2 => Self::write_le32(&mut self.shared_wram, (addr & 0x3FFC) as usize, val),
+                _ => {}
+            }
+        } else if addr >= 0x0380_0000 {
+            Self::write_le32(&mut self.arm7_wram, (addr & 0xFFFC) as usize, val);
+        } else {
+            match self.wramcnt & 3 {
+                0 => Self::write_le32(&mut self.arm7_wram, (addr & 0xFFFC) as usize, val),
+                1 => Self::write_le32(&mut self.shared_wram, (addr & 0x3FFC) as usize, val),
+                2 => Self::write_le32(&mut self.shared_wram, (0x4000 + (addr & 0x3FFC)) as usize, val),
+                3 => Self::write_le32(&mut self.shared_wram, (addr & 0x7FFC) as usize, val),
                 _ => {}
             }
         }
@@ -1065,7 +1322,7 @@ impl Bus {
 
     fn write_io32_masked(&mut self, is_arm9: bool, addr: u32, val: u32, mask: u32) {
         if addr == 0x0400_0188 {
-            if std::env::var_os("SJ_TRACE").is_some() {
+            if crate::trace_enabled() {
                 eprintln!("[PXI {}->{}] 0x{:08X}", if is_arm9 { "A9" } else { "A7" }, if is_arm9 { "A7" } else { "A9" }, val);
             }
             if self.ipc.send(is_arm9, val) {
@@ -1082,7 +1339,7 @@ impl Bus {
                     return;
                 }
                 if addr == 0x0400_0060 {
-                    self.gx.write_io(0x060, val);
+                    self.gx.write_io(0x060, val, mask);
                     return;
                 }
                 self.ppu.write_io(0, addr - 0x0400_0000, val, mask);
@@ -1093,7 +1350,7 @@ impl Bus {
                 return;
             }
             if addr >= 0x0400_0320 && addr < 0x0400_06C0 {
-                self.gx.write_io(addr - 0x0400_0000, val);
+                self.gx.write_io(addr - 0x0400_0000, val, mask);
                 if self.gx.fifo_irq_requested() {
                     self.request_irq(true, 21);
                 }
@@ -1117,8 +1374,20 @@ impl Bus {
                 };
                 if let Some(ch) = imm {
                     self.run_dma_channel(is_arm9, ch);
-                } else if is_arm9 {
-                    self.trigger_dma(true, DmaTrigger::GxFifo);
+                } else {
+                    if is_arm9 {
+                        self.trigger_dma(true, DmaTrigger::GxFifo);
+                    }
+                    let card_arm7 = (self.exmemcnt & (1 << 11)) != 0;
+                    if self.card.transfer_active && (is_arm9 == !card_arm7) {
+                        while self.card.transfer_active {
+                            let prev_pos = self.card.data_pos;
+                            self.trigger_dma(is_arm9, DmaTrigger::Gamecard);
+                            if self.card.data_pos == prev_pos {
+                                break;
+                            }
+                        }
+                    }
                 }
             }
             0x0400_0100 | 0x0400_0104 | 0x0400_0108 | 0x0400_010C => {
@@ -1139,7 +1408,7 @@ impl Bus {
                 }
             }
             0x0400_01A4 => {
-                if std::env::var_os("SJ_TRACE").is_some() && (val & 0x8000_0000) != 0 {
+                if crate::trace_enabled() && (val & 0x8000_0000) != 0 {
                     eprintln!("[CARD] romctrl=0x{:08X} cmd={:02X?}", val, self.card.cmd);
                 }
                 let (dma_ready, irq) = self.card.write_romctrl(val);
@@ -1295,5 +1564,44 @@ impl Bus {
         if irq {
             self.request_irq(is_arm9, 8 + ch_idx as u32);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn test_ov9_signature_survives_ov0_stage2_decryption() {
+        let rom_path = Path::new("../../Shin Megami Tensei - Strange Journey (USA).nds");
+        if !rom_path.exists() {
+            return;
+        }
+        let rom = NdsRom::from_file(rom_path).expect("ROM should parse cleanly");
+        let mut bus = Bus::new(&rom, None);
+        let ov0 = &rom.arm9_overlays[0];
+        let ov1 = &rom.arm9_overlays[1];
+
+        // Load OV9[0] into Main RAM
+        for (i, &b) in ov0.data.iter().enumerate() {
+            bus.write8(true, ov0.ram_addr + i as u32, b);
+        }
+        assert_eq!(bus.active_ov9, Some(0));
+
+        // Simulate Stage-2 decryption overwriting 0x02176EA0 with OV9[1]'s first 4 bytes (0xE92D4FF8)
+        let first_ov1 = u32::from_le_bytes(ov1.data[0..4].try_into().unwrap());
+        bus.write32(true, ov0.ram_addr, first_ov1);
+        assert_eq!(
+            bus.active_ov9,
+            Some(0),
+            "Decrypting OV9[0] header word must not falsely switch active_ov9 to OV9[1]"
+        );
+
+        // Loading full OV9[1] image must switch active_ov9 to Some(1)
+        for (i, &b) in ov1.data.iter().enumerate() {
+            bus.write8(true, ov1.ram_addr + i as u32, b);
+        }
+        assert_eq!(bus.active_ov9, Some(1));
     }
 }

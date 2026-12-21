@@ -61,11 +61,39 @@ impl Gamecard {
     }
 
     pub fn flush_save(&mut self) {
-        if self.save_dirty {
-            if let Some(ref p) = self.save_path {
-                let _ = fs::write(p, &self.save_data);
-            }
+        if !self.save_dirty {
+            return;
+        }
+        let Some(ref path) = self.save_path else {
             self.save_dirty = false;
+            return;
+        };
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        match fs::write(&tmp_path, &self.save_data) {
+            Ok(()) => match fs::rename(&tmp_path, path) {
+                Ok(()) => {
+                    self.save_dirty = false;
+                }
+                Err(e) => {
+                    // Fallback on platforms where rename does not overwrite an existing target
+                    if let Err(e2) = fs::write(path, &self.save_data) {
+                        eprintln!(
+                            "[Save] Failed to persist '{}' (rename: {}, direct: {})",
+                            path.display(),
+                            e,
+                            e2
+                        );
+                    } else {
+                        let _ = fs::remove_file(&tmp_path);
+                        self.save_dirty = false;
+                    }
+                }
+            },
+            Err(e) => {
+                eprintln!("[Save] Failed to write temp save '{}': {}", tmp_path.display(), e);
+            }
         }
     }
 
@@ -100,7 +128,7 @@ impl Gamecard {
             self.spi_cmd = val;
             self.spi_addr = 0;
             self.auxspidata = 0;
-            if std::env::var_os("SJ_TRACE").is_some() {
+            if crate::trace_enabled() {
                 eprintln!("[AUXSPI] cmd=0x{:02X} hold={}", val, hold);
             }
             match val {
@@ -159,7 +187,6 @@ impl Gamecard {
             }
             self.spi_cmd = 0;
             self.spi_pos = 0;
-            self.flush_save();
         }
     }
 
@@ -282,5 +309,11 @@ impl Gamecard {
         } else {
             (w, false)
         }
+    }
+}
+
+impl Drop for Gamecard {
+    fn drop(&mut self) {
+        self.flush_save();
     }
 }

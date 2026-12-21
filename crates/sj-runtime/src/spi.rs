@@ -15,6 +15,7 @@ pub struct SpiBus {
     pub pmic_regs: [u8; 8],
     pub pmic_reg: usize,
     pub pmic_pos: u32,
+    pub pmic_read: bool,
 
     // TSC2046 Touchscreen
     pub touch_x: u16,
@@ -108,6 +109,7 @@ impl SpiBus {
             pmic_regs: [0x0D, 0, 0, 0, 0, 0, 0, 0],
             pmic_reg: 0,
             pmic_pos: 0,
+            pmic_read: false,
             touch_x: 0,
             touch_y: 0,
             touch_down: false,
@@ -129,6 +131,7 @@ impl SpiBus {
         if was_en && !now_en {
             self.fw_pos = 0;
             self.pmic_pos = 0;
+            self.pmic_read = false;
         }
     }
 
@@ -146,14 +149,14 @@ impl SpiBus {
 
         match dev {
             0 => {
-                // PMIC
+                // PMIC: command byte carries register index in bits 0..2 and R/W direction in bit 7 (1 = read, 0 = write)
                 if self.pmic_pos == 0 {
                     self.pmic_reg = (val & 7) as usize;
+                    self.pmic_read = (val & 0x80) != 0;
                     self.spidata = 0;
                     self.pmic_pos = 1;
                 } else {
-                    if (val & 0x80) != 0 {
-                        // read
+                    if self.pmic_read {
                         self.spidata = self.pmic_regs[self.pmic_reg];
                     } else {
                         self.pmic_regs[self.pmic_reg] = val;
@@ -163,6 +166,7 @@ impl SpiBus {
                 }
                 if !hold {
                     self.pmic_pos = 0;
+                    self.pmic_read = false;
                 }
             }
             1 => {
@@ -242,5 +246,30 @@ impl SpiBus {
         }
 
         (self.spicnt & (1 << 14)) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pmic_read_and_write_protocol() {
+        let mut spi = SpiBus::new();
+        // Enable SPI, device 0 (PMIC), HOLD=1
+        spi.write_cnt((1 << 15) | (1 << 11));
+        // Write 0x85 to PMIC register 2 (bit 7 = 0 on command byte)
+        spi.write_data(0x02);
+        spi.write_cnt(1 << 15); // release HOLD on second byte
+        spi.write_data(0x85);
+        assert_eq!(spi.pmic_regs[2], 0x85);
+
+        // Read back PMIC register 2 (bit 7 = 1 on command byte, dummy 0x00 data byte)
+        spi.write_cnt((1 << 15) | (1 << 11));
+        spi.write_data(0x80 | 0x02);
+        spi.write_cnt(1 << 15);
+        spi.write_data(0x00);
+        assert_eq!(spi.read_data(), 0x85);
+        assert_eq!(spi.pmic_regs[2], 0x85, "Reading PMIC register must not overwrite it");
     }
 }

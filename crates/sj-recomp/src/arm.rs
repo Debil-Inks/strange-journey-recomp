@@ -412,6 +412,9 @@ pub fn decode_arm(word: u32) -> ArmInsn {
         let offset = if i {
             HalfwordOffset::Imm(((word >> 4) & 0xF0) | (word & 0xF))
         } else {
+            if (word & 0x0F00) != 0 {
+                return ArmInsn::Undefined(word);
+            }
             HalfwordOffset::Reg((word & 0xF) as u8)
         };
         let op = match (l, sh) {

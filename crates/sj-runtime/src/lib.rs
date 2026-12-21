@@ -13,3 +13,11 @@ pub mod scheduler;
 pub mod spi;
 pub mod spu;
 pub mod timer;
+
+use std::sync::OnceLock;
+
+#[inline]
+pub fn trace_enabled() -> bool {
+    static TRACE: OnceLock<bool> = OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("SJ_TRACE").is_some())
+}

@@ -63,9 +63,20 @@ fn blend_colors(c1: u32, c2: u32, eva: u32, evb: u32) -> u32 {
 struct PixelLayer {
     color: u32,
     prio: u8,
-    layer: u8, // 0..3 = BG0..3, 4 = OBJ, 5 = Backdrop
+    layer: u8, // 0..3 = BG0..3, 4 = OBJ, 5 = Backdrop (matches BLDCNT bit indices)
     semi_transparent: bool,
-    alpha: u8, // For 3D layer alpha (0..31)
+    alpha: u8,        // For 3D layer alpha (0..31)
+    bitmap_alpha: u8, // For 16-bit bitmap OBJ alpha (1..=16, 0 = not bitmap OBJ)
+}
+
+/// Tie-break order at equal priority: OBJ (4) beats BG0..3 (0..3), which beat Backdrop (5).
+#[inline]
+fn layer_sort_key(layer: u8) -> u8 {
+    match layer {
+        4 => 0,
+        0..=3 => layer + 1,
+        _ => 5,
+    }
 }
 
 #[derive(Clone)]
@@ -327,11 +338,12 @@ impl Ppu {
         }
         let line_off = (y as usize) * 256;
 
-        // Render Engine A
+        // Render Engine A (Display Capture Source A samples pre-MASTER_BRIGHT graphics output)
         let capture_active = (self.dispcapcnt & 0x8000_0000) != 0;
         let disp_mode_a = (self.engines[0].dispcnt >> 16) & 3;
         if capture_active && disp_mode_a == 2 {
             let mut cap_line = [0u32; 256];
+            let mut dummy_post = [0u32; 256];
             let saved = self.engines[0].dispcnt;
             self.engines[0].dispcnt = (saved & !(3 << 16)) | (1 << 16);
             Self::render_engine_line(
@@ -342,12 +354,15 @@ impl Ppu {
                 &palette[0x000..0x400],
                 &oam[0x000..0x400],
                 Some(gx_line),
-                &mut cap_line,
+                &mut dummy_post,
+                Some(&mut cap_line),
             );
             self.engines[0].dispcnt = saved;
             self.fb_a_capture[line_off..line_off + 256].copy_from_slice(&cap_line);
         }
         let mut line_a = [0u32; 256];
+        let mut cap_pre = [0u32; 256];
+        let capture_this = capture_active && disp_mode_a != 2;
         Self::render_engine_line(
             0,
             &mut self.engines[0],
@@ -357,9 +372,10 @@ impl Ppu {
             &oam[0x000..0x400],
             Some(gx_line),
             &mut line_a,
+            if capture_this { Some(&mut cap_pre) } else { None },
         );
-        if capture_active && disp_mode_a != 2 {
-            self.fb_a_capture[line_off..line_off + 256].copy_from_slice(&line_a);
+        if capture_this {
+            self.fb_a_capture[line_off..line_off + 256].copy_from_slice(&cap_pre);
         }
         self.fb_a[line_off..line_off + 256].copy_from_slice(&line_a);
 
@@ -374,6 +390,7 @@ impl Ppu {
             &oam[0x400..0x800],
             None,
             &mut line_b,
+            None,
         );
         self.fb_b[line_off..line_off + 256].copy_from_slice(&line_b);
     }
@@ -388,6 +405,7 @@ impl Ppu {
         oam: &[u8],
         gx_line: Option<&[u32; 256]>,
         out: &mut [u32; 256],
+        mut out_pre_bright: Option<&mut [u32; 256]>,
     ) {
         if y == 0 {
             eng.bgx_ref = eng.bgx;
@@ -400,6 +418,9 @@ impl Ppu {
 
         // Display mode 0: Display Off (white screen)
         if disp_mode == 0 {
+            if let Some(ref mut pre) = out_pre_bright {
+                pre.fill(0x00FFFFFF);
+            }
             let c = apply_brightness(0x00FFFFFF, mb_mode, mb_factor);
             out.fill(c);
             return;
@@ -411,7 +432,11 @@ impl Ppu {
             let base = (y as u32) * 256 * 2;
             for x in 0..256usize {
                 let raw = vram.read_lcdc_u16(bank, base + (x as u32) * 2);
-                out[x] = apply_brightness(rgb555_to_u32(raw), mb_mode, mb_factor);
+                let c = rgb555_to_u32(raw);
+                if let Some(ref mut pre) = out_pre_bright {
+                    pre[x] = c;
+                }
+                out[x] = apply_brightness(c, mb_mode, mb_factor);
             }
             return;
         }
@@ -426,6 +451,7 @@ impl Ppu {
             layer: 5,
             semi_transparent: false,
             alpha: 31,
+            bitmap_alpha: 0,
         }; 256];
         let mut bot = top;
 
@@ -437,8 +463,9 @@ impl Ppu {
                           alpha: u8,
                           top: &mut [PixelLayer; 256],
                           bot: &mut [PixelLayer; 256]| {
+            let new_key = layer_sort_key(layer);
             let cur_top = top[x];
-            if prio < cur_top.prio || (prio == cur_top.prio && layer < cur_top.layer) {
+            if prio < cur_top.prio || (prio == cur_top.prio && new_key < layer_sort_key(cur_top.layer)) {
                 bot[x] = cur_top;
                 top[x] = PixelLayer {
                     color,
@@ -446,16 +473,18 @@ impl Ppu {
                     layer,
                     semi_transparent: semi,
                     alpha,
+                    bitmap_alpha: 0,
                 };
             } else {
                 let cur_bot = bot[x];
-                if prio < cur_bot.prio || (prio == cur_bot.prio && layer < cur_bot.layer) {
+                if prio < cur_bot.prio || (prio == cur_bot.prio && new_key < layer_sort_key(cur_bot.layer)) {
                     bot[x] = PixelLayer {
                         color,
                         prio,
                         layer,
                         semi_transparent: semi,
                         alpha,
+                        bitmap_alpha: 0,
                     };
                 }
             }
@@ -551,6 +580,9 @@ impl Ppu {
                 let g = ((((t.color >> 8) & 0xFF) * a + ((b.color >> 8) & 0xFF) * inv) >> 5).min(255);
                 let bl = (((t.color & 0xFF) * a + (b.color & 0xFF) * inv) >> 5).min(255);
                 color = (r << 16) | (g << 8) | bl;
+            } else if t.layer == 4 && t.bitmap_alpha > 0 && t.bitmap_alpha < 16 && target2 {
+                let bmp_eva = t.bitmap_alpha as u32;
+                color = blend_colors(t.color, b.color, bmp_eva, 16 - bmp_eva);
             } else if t.semi_transparent && target2 {
                 color = blend_colors(t.color, b.color, eva, evb);
             } else if target1 {
@@ -562,6 +594,9 @@ impl Ppu {
                 }
             }
 
+            if let Some(ref mut pre) = out_pre_bright {
+                pre[x] = color;
+            }
             out[x] = apply_brightness(color, mb_mode, mb_factor);
         }
     }
@@ -924,7 +959,15 @@ impl Ppu {
         let tile_boundary = 32u32 << ((eng.dispcnt >> 20) & 3);
         let ext_pal_en = (eng.dispcnt & (1 << 31)) != 0;
 
-        let mut obj_drawn = [false; 256];
+        #[derive(Clone, Copy)]
+        struct ObjPixel {
+            color: u32,
+            prio: u8,
+            semi: bool,
+            bitmap_alpha: u8,
+        }
+
+        let mut obj_line: [Option<ObjPixel>; 256] = [None; 256];
 
         for i in 0..128usize {
             let off = i * 8;
@@ -957,12 +1000,9 @@ impl Ppu {
                 (w, h)
             };
 
-            let mut sy = (attr0 & 0xFF) as i32;
-            if sy >= 192 {
-                sy -= 256;
-            }
-            let yi = y as i32;
-            if yi < sy || yi >= sy + bound_h {
+            let sy_raw = (attr0 & 0xFF) as i32;
+            let local_y = (y as i32 - sy_raw) & 0xFF;
+            if local_y >= bound_h {
                 continue;
             }
 
@@ -974,6 +1014,10 @@ impl Ppu {
             let tile_base_num = (attr2 & 0x3FF) as u32;
             let prio = ((attr2 >> 10) & 3) as u8;
             let pal_num = ((attr2 >> 12) & 0xF) as u32;
+            if is_bitmap && pal_num == 0 {
+                continue; // 16-bit bitmap OBJ with alpha 0 is completely transparent
+            }
+            let bitmap_alpha = if is_bitmap { (pal_num + 1) as u8 } else { 0 };
 
             // Affine parameters if rot_scale
             let (pa, pb, pc, pd) = if rot_scale {
@@ -991,15 +1035,16 @@ impl Ppu {
             let hflip = !rot_scale && (attr1 & (1 << 12)) != 0;
             let vflip = !rot_scale && (attr1 & (1 << 13)) != 0;
 
-            let local_y = yi - sy;
             for local_x in 0..bound_w {
                 let screen_x = sx + local_x;
                 if !(0..256).contains(&screen_x) {
                     continue;
                 }
                 let ux = screen_x as usize;
-                if obj_drawn[ux] {
-                    continue;
+                if let Some(prev) = obj_line[ux] {
+                    if prio >= prev.prio {
+                        continue;
+                    }
                 }
 
                 let (tx, ty) = if rot_scale {
@@ -1087,9 +1132,99 @@ impl Ppu {
                     u16::from_le_bytes([pal[po], pal[po + 1]])
                 };
 
-                obj_drawn[ux] = true;
-                push_pixel(ux, rgb555_to_u32(color_raw), prio, 4, semi_transparent, 31, top, bot);
+                obj_line[ux] = Some(ObjPixel {
+                    color: rgb555_to_u32(color_raw),
+                    prio,
+                    semi: semi_transparent,
+                    bitmap_alpha,
+                });
             }
         }
+
+        for (x, entry) in obj_line.into_iter().enumerate() {
+            if let Some(op) = entry {
+                push_pixel(x, op.color, op.prio, 4, op.semi, 31, top, bot);
+                if op.bitmap_alpha > 0 && top[x].layer == 4 {
+                    top[x].bitmap_alpha = op.bitmap_alpha;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_obj_beats_bg_at_equal_priority() {
+        let mut ppu = Ppu::new();
+        // Enable BG0 (bit 8) and OBJ (bit 12), mode 1 (bit 16)
+        ppu.write_io(0, 0x00, (1 << 16) | (1 << 8) | (1 << 12), 0xFFFF_FFFF);
+        // BG0 prio 1, 4bpp
+        ppu.write_io(0, 0x08, 1, 0xFFFF);
+
+        let mut vram_a = vec![0u8; 128 * 1024];
+        let mut vram_b = vec![0u8; 128 * 1024];
+        // VRAM A -> BG A (MST=1, en=0x80), VRAM B -> OBJ A (MST=2, en=0x80)
+        let mut cnt = [0u8; 9];
+        cnt[0] = 0x81;
+        cnt[1] = 0x82;
+
+        // BG0 tile 1 at (0,0) = color index 1 (green)
+        vram_a[0] = 1;
+        vram_a[32] = 0x11;
+        // OBJ tile 0 pixel (0,0) = color index 1 (red)
+        vram_b[0] = 0x11;
+
+        let mut pal = [0u8; 0x800];
+        // BG pal[1] = green (0x03E0)
+        pal[2..4].copy_from_slice(&0x03E0u16.to_le_bytes());
+        // OBJ pal[1] = red (0x001F)
+        pal[0x202..0x204].copy_from_slice(&0x001Fu16.to_le_bytes());
+
+        let mut oam = [0u8; 0x800];
+        // OAM[0]: y=0, x=0, 8x8, tile=0, prio=1 (same as BG0)
+        oam[0..2].copy_from_slice(&0x0000u16.to_le_bytes());
+        oam[2..4].copy_from_slice(&0x0000u16.to_le_bytes());
+        oam[4..6].copy_from_slice(&(1u16 << 10).to_le_bytes());
+
+        let empty = [0u8; 4];
+        let vb = VramBanks {
+            a: &vram_a, b: &vram_b, c: &empty, d: &empty, e: &empty, f: &empty, g: &empty, h: &empty, i: &empty, cnt,
+        };
+        let gx_line = [0u32; 256];
+        ppu.render_scanline(0, &vb, &pal, &oam, &gx_line);
+        assert_eq!(ppu.fb_a[0], rgb555_to_u32(0x001F), "OBJ must draw in front of BG at equal priority");
+    }
+
+    #[test]
+    fn test_inter_obj_priority_wins_over_oam_order() {
+        let mut ppu = Ppu::new();
+        ppu.write_io(0, 0x00, (1 << 16) | (1 << 12), 0xFFFF_FFFF);
+
+        let mut vram_b = vec![0u8; 128 * 1024];
+        vram_b[0] = 0x11; // tile 0 -> color 1
+        vram_b[32] = 0x22; // tile 1 -> color 2
+        let mut cnt = [0u8; 9];
+        cnt[1] = 0x82;
+
+        let mut pal = [0u8; 0x800];
+        pal[0x202..0x204].copy_from_slice(&0x001Fu16.to_le_bytes()); // red
+        pal[0x204..0x206].copy_from_slice(&0x7C00u16.to_le_bytes()); // blue
+
+        let mut oam = [0u8; 0x800];
+        // OAM[0]: lower priority (prio=2), red
+        oam[4..6].copy_from_slice(&(2u16 << 10).to_le_bytes());
+        // OAM[1]: higher priority (prio=0), blue (tile 1)
+        oam[12..14].copy_from_slice(&(1u16).to_le_bytes());
+
+        let empty = [0u8; 4];
+        let vb = VramBanks {
+            a: &empty, b: &vram_b, c: &empty, d: &empty, e: &empty, f: &empty, g: &empty, h: &empty, i: &empty, cnt,
+        };
+        let gx_line = [0u32; 256];
+        ppu.render_scanline(0, &vb, &pal, &oam, &gx_line);
+        assert_eq!(ppu.fb_a[0], rgb555_to_u32(0x7C00), "Higher priority OAM[1] must beat OAM[0]");
     }
 }

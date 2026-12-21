@@ -81,10 +81,10 @@ pub fn emit_all(analysis: &AnalysisResult, out_dir: &Path) -> Result<EmitStats, 
         }
     }
 
-    arm9_static_entries.sort_by_key(|e| e.0);
-    arm7_entries.sort_by_key(|e| e.0);
+    sanitize_dispatch_table(&mut arm9_static_entries);
+    sanitize_dispatch_table(&mut arm7_entries);
     for (_, entries) in &mut ov9_entries {
-        entries.sort_by_key(|e| e.0);
+        sanitize_dispatch_table(entries);
     }
 
     // Emit mod.rs
@@ -153,6 +153,34 @@ pub fn dispatch_arm7(pc: u32) -> Option<RecompFn> {{
         total_functions,
         total_instructions,
     })
+}
+
+/// Ensure dispatch table intervals `[start, end)` are strictly sorted and non-overlapping
+/// so `binary_search_by` is guaranteed to behave deterministically.
+fn sanitize_dispatch_table(entries: &mut Vec<(u32, u32, String)>) {
+    entries.sort_by_key(|e| (e.0, std::cmp::Reverse(e.1)));
+    let mut clean: Vec<(u32, u32, String)> = Vec::with_capacity(entries.len());
+    for (start, end, path) in entries.drain(..) {
+        if start >= end {
+            continue;
+        }
+        if let Some(prev) = clean.last_mut() {
+            if start < prev.1 {
+                if end <= prev.1 {
+                    // Completely covered by an earlier entry
+                    continue;
+                }
+                // Trim previous entry's end to avoid interval overlap
+                if start > prev.0 {
+                    prev.1 = start;
+                } else {
+                    continue;
+                }
+            }
+        }
+        clean.push((start, end, path));
+    }
+    *entries = clean;
 }
 
 fn write_table(out: &mut String, name: &str, entries: &[(u32, u32, String)]) {
@@ -740,8 +768,14 @@ fn emit_arm_insn(out: &mut String, insn: ArmInsn, pc: u32, func: &FunctionInfo, 
             if cp == 15 {
                 writeln!(
                     out,
-                    "{}cpu.cp15_mcr({}, {}, {}, {}, cpu.r[{}]);",
+                    "{}cpu.cp15_mcr(bus, {}, {}, {}, {}, cpu.r[{}]);",
                     ind, crn, crm, op1, op2, rd
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{}if cpu.halted {{ return DispatchAction::Yield(0x{:08X}); }}",
+                    ind, next_pc
                 )
                 .unwrap();
             }
@@ -751,6 +785,12 @@ fn emit_arm_insn(out: &mut String, insn: ArmInsn, pc: u32, func: &FunctionInfo, 
             writeln!(out, "{}if let Some(target) = cpu.swi(bus, 0x{:06X}) {{", ind, comment).unwrap();
             writeln!(out, "{}    return DispatchAction::Jump(target);", ind).unwrap();
             writeln!(out, "{}}}", ind).unwrap();
+            writeln!(
+                out,
+                "{}if cpu.halted {{ return DispatchAction::Yield(0x{:08X}); }}",
+                ind, next_pc
+            )
+            .unwrap();
         }
         ArmInsn::CoprocNop { .. } | ArmInsn::BlxImm { .. } | ArmInsn::Pld | ArmInsn::Bkpt { .. } | ArmInsn::Undefined(_) => {}
     }
@@ -1003,6 +1043,12 @@ fn emit_thumb_insn(out: &mut String, insn: ThumbInsn, pc: u32, func: &FunctionIn
             writeln!(out, "{}if let Some(target) = cpu.swi(bus, 0x{:02X}) {{", ind, comment).unwrap();
             writeln!(out, "{}    return DispatchAction::Jump(target);", ind).unwrap();
             writeln!(out, "{}}}", ind).unwrap();
+            writeln!(
+                out,
+                "{}if cpu.halted {{ return DispatchAction::Yield(0x{:08X}); }}",
+                ind, next_pc
+            )
+            .unwrap();
             emit_fallthrough(out, ind, next_pc, func);
         }
         ThumbInsn::Branch { offset } => {

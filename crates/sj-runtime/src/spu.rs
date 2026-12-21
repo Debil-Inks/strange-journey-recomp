@@ -225,6 +225,9 @@ impl Channel {
                             2 => {
                                 self.active = false;
                                 self.cnt &= !(1 << 31);
+                                if (self.cnt & (1 << 15)) == 0 {
+                                    self.current_sample = 0;
+                                }
                             }
                             _ => {
                                 self.pos_bytes = loop_start.max(4);
@@ -357,6 +360,9 @@ impl Spu {
                             self.channels[ch].start();
                         } else if !now_enabled {
                             self.channels[ch].active = false;
+                            if (self.channels[ch].cnt & (1 << 15)) == 0 {
+                                self.channels[ch].current_sample = 0;
+                            }
                         }
                     }
                     0x4 => {
@@ -426,33 +432,35 @@ impl Spu {
                 let mute_ch3 = (self.soundcnt & (1 << 13)) != 0;
                 for ch_idx in 0..16 {
                     let ch = &mut self.channels[ch_idx];
-                    if !ch.active || !ch.enabled() {
-                        continue;
-                    }
-                    let period = (0x10000u32).saturating_sub(ch.tmr as u32).max(1);
-                    ch.timer_acc += TIMER_TICKS_PER_SAMPLE;
-                    let mut step_sum: i64 = 0;
-                    let mut step_cnt: i64 = 0;
-                    while ch.timer_acc >= period {
-                        ch.timer_acc -= period;
-                        ch.step_sample(ch_idx, &read_mem);
-                        step_sum += ch.current_sample as i64;
-                        step_cnt += 1;
-                        if !ch.active {
-                            break;
+                    let s = if ch.active && ch.enabled() {
+                        let period = (0x10000u32).saturating_sub(ch.tmr as u32).max(1);
+                        ch.timer_acc += TIMER_TICKS_PER_SAMPLE;
+                        let mut step_sum: i64 = 0;
+                        let mut step_cnt: i64 = 0;
+                        while ch.timer_acc >= period {
+                            ch.timer_acc -= period;
+                            ch.step_sample(ch_idx, &read_mem);
+                            step_sum += ch.current_sample as i64;
+                            step_cnt += 1;
+                            if !ch.active {
+                                break;
+                            }
                         }
-                    }
+                        if step_cnt > 0 {
+                            step_sum / step_cnt
+                        } else {
+                            ch.current_sample as i64
+                        }
+                    } else if (ch.cnt & (1 << 15)) != 0 && ch.current_sample != 0 {
+                        // Hold mode: continue outputting the last sample after one-shot completion
+                        ch.current_sample as i64
+                    } else {
+                        continue;
+                    };
 
                     if (ch_idx == 1 && mute_ch1) || (ch_idx == 3 && mute_ch3) {
                         continue;
                     }
-
-                    // Box-filter average when stepping multiple times per output sample
-                    let s = if step_cnt > 0 {
-                        step_sum / step_cnt
-                    } else {
-                        ch.current_sample as i64
-                    };
                     let vol = ch.volume() as i64;
                     let shift = ch.vol_shift();
                     let scaled = (s * vol) >> (7 + shift);

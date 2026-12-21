@@ -132,7 +132,9 @@ impl NdsRom {
 
         // Extract ARM9 raw slice
         let a9_start = header.arm9_rom_offset as usize;
-        let a9_end = a9_start + header.arm9_size as usize;
+        let a9_end = a9_start
+            .checked_add(header.arm9_size as usize)
+            .ok_or_else(|| "ARM9 range overflow".to_string())?;
         if a9_end > raw.len() {
             return Err("ARM9 range out of bounds".to_string());
         }
@@ -140,9 +142,9 @@ impl NdsRom {
 
         // Parse NitroFooter (12 bytes right after ARM9 in ROM)
         let mut arm9_module_params = None;
-        if a9_end + 12 <= raw.len() && r32(&raw, a9_end) == 0xDEC0_0621 {
+        if a9_end.checked_add(12).map_or(false, |e| e <= raw.len()) && r32(&raw, a9_end) == 0xDEC0_0621 {
             let params_off = r32(&raw, a9_end + 4) as usize;
-            if params_off + 0x1C <= arm9_raw.len() {
+            if params_off.checked_add(0x1C).map_or(false, |e| e <= arm9_raw.len()) {
                 arm9_module_params = Some(ModuleParams {
                     autoload_list_start: r32(arm9_raw, params_off),
                     autoload_list_end: r32(arm9_raw, params_off + 4),
@@ -158,7 +160,18 @@ impl NdsRom {
         // Decompress ARM9 if compressed_static_end != 0
         let arm9_decompressed = if let Some(ref mp) = arm9_module_params {
             if mp.compressed_static_end != 0 {
-                let comp_end = (mp.compressed_static_end - header.arm9_ram_addr) as usize;
+                let comp_end = mp
+                    .compressed_static_end
+                    .checked_sub(header.arm9_ram_addr)
+                    .ok_or_else(|| "Invalid ARM9 compressed_static_end".to_string())?
+                    as usize;
+                if comp_end > arm9_raw.len() {
+                    return Err(format!(
+                        "ARM9 compressed_static_end out of bounds: 0x{:X} > 0x{:X}",
+                        comp_end,
+                        arm9_raw.len()
+                    ));
+                }
                 let mut decomp = blz::decompress_blz(&arm9_raw[..comp_end])?;
                 if comp_end < arm9_raw.len() {
                     decomp.extend_from_slice(&arm9_raw[comp_end..]);
@@ -176,30 +189,38 @@ impl NdsRom {
         let mut arm9_static = arm9_decompressed.clone();
         if let Some(ref mp) = arm9_module_params {
             if mp.autoload_list_end > mp.autoload_list_start {
-                let list_start = (mp.autoload_list_start - header.arm9_ram_addr) as usize;
-                let list_end = (mp.autoload_list_end - header.arm9_ram_addr) as usize;
-                let mut data_cursor = (mp.autoload_start - header.arm9_ram_addr) as usize;
-                if list_end <= arm9_decompressed.len() {
-                    let mut p = list_start;
-                    while p + 12 <= list_end {
-                        let load_addr = r32(&arm9_decompressed, p);
-                        let size = r32(&arm9_decompressed, p + 4);
-                        let bss_size = r32(&arm9_decompressed, p + 8);
-                        let end_cursor = data_cursor + size as usize;
-                        if end_cursor <= arm9_decompressed.len() {
-                            arm9_autoloads.push(AutoloadBlock {
-                                load_addr,
-                                size,
-                                bss_size,
-                                data: arm9_decompressed[data_cursor..end_cursor].to_vec(),
-                            });
+                if let (Some(ls), Some(le), Some(ast)) = (
+                    mp.autoload_list_start.checked_sub(header.arm9_ram_addr),
+                    mp.autoload_list_end.checked_sub(header.arm9_ram_addr),
+                    mp.autoload_start.checked_sub(header.arm9_ram_addr),
+                ) {
+                    let list_start = ls as usize;
+                    let list_end = le as usize;
+                    let static_len = ast as usize;
+                    let mut data_cursor = static_len;
+                    if list_end <= arm9_decompressed.len() {
+                        let mut p = list_start;
+                        while p + 12 <= list_end {
+                            let load_addr = r32(&arm9_decompressed, p);
+                            let size = r32(&arm9_decompressed, p + 4);
+                            let bss_size = r32(&arm9_decompressed, p + 8);
+                            let Some(end_cursor) = data_cursor.checked_add(size as usize) else {
+                                return Err("ARM9 autoload size overflow".to_string());
+                            };
+                            if end_cursor <= arm9_decompressed.len() {
+                                arm9_autoloads.push(AutoloadBlock {
+                                    load_addr,
+                                    size,
+                                    bss_size,
+                                    data: arm9_decompressed[data_cursor..end_cursor].to_vec(),
+                                });
+                            }
+                            data_cursor = end_cursor;
+                            p += 12;
                         }
-                        data_cursor = end_cursor;
-                        p += 12;
-                    }
-                    let static_len = (mp.autoload_start - header.arm9_ram_addr) as usize;
-                    if static_len <= arm9_decompressed.len() {
-                        arm9_static = arm9_decompressed[..static_len].to_vec();
+                        if static_len <= arm9_decompressed.len() {
+                            arm9_static = arm9_decompressed[..static_len].to_vec();
+                        }
                     }
                 }
             }
@@ -209,7 +230,12 @@ impl NdsRom {
         let mut arm9_overlays = Vec::new();
         let ov9_count = (header.ov9_size / 32) as usize;
         for i in 0..ov9_count {
-            let off = header.ov9_offset as usize + i * 32;
+            let off = (header.ov9_offset as usize)
+                .checked_add(i * 32)
+                .ok_or_else(|| "OV9 table offset overflow".to_string())?;
+            if off.checked_add(32).map_or(true, |e| e > raw.len()) {
+                return Err(format!("OV9 table entry {} out of bounds", i));
+            }
             let id = r32(&raw, off);
             let ram_addr = r32(&raw, off + 4);
             let ram_size = r32(&raw, off + 8);
@@ -219,13 +245,24 @@ impl NdsRom {
             let file_id = r32(&raw, off + 24);
             let flags = r32(&raw, off + 28);
 
-            let fat_entry = header.fat_offset as usize + (file_id as usize) * 8;
+            let fat_entry = (header.fat_offset as usize)
+                .checked_add((file_id as usize).saturating_mul(8))
+                .ok_or_else(|| format!("OV9 {} FAT offset overflow", id))?;
+            if fat_entry.checked_add(8).map_or(true, |e| e > raw.len()) {
+                return Err(format!("OV9 {} FAT entry out of bounds", id));
+            }
             let f_start = r32(&raw, fat_entry) as usize;
             let f_end = r32(&raw, fat_entry + 4) as usize;
+            if f_start > f_end || f_end > raw.len() {
+                return Err(format!("OV9 {} file range out of bounds", id));
+            }
             let ov_raw = &raw[f_start..f_end];
 
             let data = if (flags & 0x0100_0000) != 0 {
                 let comp_sz = (flags & 0x00FF_FFFF) as usize;
+                if comp_sz > ov_raw.len() {
+                    return Err(format!("OV9 {} compressed size out of bounds", id));
+                }
                 let mut decomp = blz::decompress_blz(&ov_raw[..comp_sz])?;
                 if comp_sz < ov_raw.len() {
                     decomp.extend_from_slice(&ov_raw[comp_sz..]);
@@ -250,7 +287,9 @@ impl NdsRom {
 
         // Extract ARM7 raw binary
         let a7_start = header.arm7_rom_offset as usize;
-        let a7_end = a7_start + header.arm7_size as usize;
+        let a7_end = a7_start
+            .checked_add(header.arm7_size as usize)
+            .ok_or_else(|| "ARM7 range overflow".to_string())?;
         if a7_end > raw.len() {
             return Err("ARM7 range out of bounds".to_string());
         }
