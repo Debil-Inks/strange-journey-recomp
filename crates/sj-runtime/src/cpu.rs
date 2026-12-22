@@ -587,6 +587,30 @@ impl Cpu {
     ) -> Option<u32> {
         let count = reg_list.count_ones();
         if count == 0 {
+            let final_base = if u {
+                base.wrapping_add(0x40)
+            } else {
+                base.wrapping_sub(0x40)
+            };
+            if w {
+                self.r[rn] = final_base;
+            }
+            if !self.is_arm9 {
+                // ARMv4T (ARM7): empty LDM loads PC from base
+                let addr = match (u, p) {
+                    (true, false) => base,
+                    (true, true) => base.wrapping_add(4),
+                    (false, false) => base.wrapping_sub(0x3C),
+                    (false, true) => base.wrapping_sub(0x40),
+                };
+                let val = bus.read32(false, addr & !3);
+                if s {
+                    self.restore_cpsr_from_spsr();
+                }
+                let target = if self.is_thumb() { val & !1 } else { val & !3 };
+                self.r[15] = target;
+                return Some(target);
+            }
             return None;
         }
         let mut addr = match (u, p) {
@@ -661,6 +685,23 @@ impl Cpu {
     ) {
         let count = reg_list.count_ones();
         if count == 0 {
+            if !self.is_arm9 {
+                // ARMv4T (ARM7): empty STM stores PC at the effective address
+                let addr = match (u, p) {
+                    (true, false) => base,
+                    (true, true) => base.wrapping_add(4),
+                    (false, false) => base.wrapping_sub(0x3C),
+                    (false, true) => base.wrapping_sub(0x40),
+                };
+                bus.write32(false, addr & !3, pc_val);
+            }
+            if w {
+                self.r[rn] = if u {
+                    base.wrapping_add(0x40)
+                } else {
+                    base.wrapping_sub(0x40)
+                };
+            }
             return;
         }
         let mut addr = match (u, p) {

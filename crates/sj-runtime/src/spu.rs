@@ -29,26 +29,27 @@ const PSG_DUTY: [[i16; 8]; 8] = [
 const TIMER_TICKS_PER_SAMPLE: u32 = 512;
 
 #[derive(Clone, Debug, Default)]
-struct Channel {
-    cnt: u32,
-    sad: u32,
-    tmr: u16,
-    pnt: u16,
-    len: u32,
+pub(crate) struct Channel {
+    pub(crate) cnt: u32,
+    pub(crate) sad: u32,
+    pub(crate) tmr: u16,
+    pub(crate) pnt: u16,
+    pub(crate) len: u32,
 
     // Runtime state
-    active: bool,
-    timer_acc: u32,
-    pos_bytes: u32,
-    adpcm_nibble: u8,
-    adpcm_val: i32,
-    adpcm_idx: i32,
-    adpcm_loop_val: i32,
-    adpcm_loop_idx: i32,
-    adpcm_header_read: bool,
-    psg_phase: u8,
-    lfsr: u16,
-    current_sample: i16,
+    pub(crate) active: bool,
+    pub(crate) timer_acc: u32,
+    pub(crate) pos_bytes: u32,
+    pub(crate) adpcm_nibble: u8,
+    pub(crate) adpcm_val: i32,
+    pub(crate) adpcm_idx: i32,
+    pub(crate) adpcm_loop_val: i32,
+    pub(crate) adpcm_loop_idx: i32,
+    pub(crate) adpcm_header_read: bool,
+    pub(crate) psg_phase: u8,
+    pub(crate) lfsr: u16,
+    pub(crate) prev_sample: i16,
+    pub(crate) current_sample: i16,
 }
 
 impl Channel {
@@ -121,10 +122,12 @@ impl Channel {
         self.adpcm_header_read = false;
         self.psg_phase = 0;
         self.lfsr = 0x7FFF;
+        self.prev_sample = 0;
         self.current_sample = 0;
     }
 
     fn step_sample<F: Fn(u32) -> u8>(&mut self, ch_idx: usize, read_mem: &F) {
+        self.prev_sample = self.current_sample;
         let fmt = self.format();
         let loop_start = (self.pnt as u32) * 4;
         let total_bytes = loop_start.saturating_add((self.len & 0x3FFFFF) * 4);
@@ -281,16 +284,17 @@ impl Channel {
 }
 
 pub struct Spu {
-    channels: [Channel; 16],
-    soundcnt: u16,
-    soundbias: u16,
-    sndcap0cnt: u8,
-    sndcap1cnt: u8,
-    sndcap0dad: u32,
-    sndcap0len: u16,
-    sndcap1dad: u32,
-    sndcap1len: u16,
+    pub(crate) channels: [Channel; 16],
+    pub(crate) soundcnt: u16,
+    pub(crate) soundbias: u16,
+    pub(crate) sndcap0cnt: u8,
+    pub(crate) sndcap1cnt: u8,
+    pub(crate) sndcap0dad: u32,
+    pub(crate) sndcap0len: u16,
+    pub(crate) sndcap1dad: u32,
+    pub(crate) sndcap1len: u16,
     sample_buf: Vec<i16>,
+    pub linear_interp: bool,
     pub total_samples_generated: u64,
     pub non_zero_samples: u64,
     pub peak_sample: i16,
@@ -315,6 +319,7 @@ impl Spu {
             sndcap1dad: 0,
             sndcap1len: 0,
             sample_buf: Vec::with_capacity(4096),
+            linear_interp: true,
             total_samples_generated: 0,
             non_zero_samples: 0,
             peak_sample: 0,
@@ -448,6 +453,10 @@ impl Spu {
                         }
                         if step_cnt > 0 {
                             step_sum / step_cnt
+                        } else if self.linear_interp && ch.format() < 3 {
+                            let prev = ch.prev_sample as i64;
+                            let cur = ch.current_sample as i64;
+                            prev + ((cur - prev) * (ch.timer_acc as i64)) / (period as i64)
                         } else {
                             ch.current_sample as i64
                         }

@@ -648,7 +648,11 @@ fn emit_arm_insn(out: &mut String, insn: ArmInsn, pc: u32, func: &FunctionInfo, 
                     }
                 }
                 HalfwordOp::Ldrh => {
-                    writeln!(out, "{}let val = bus.read16({}, {}) as u32;", ind, is_arm9, eff).unwrap();
+                    if is_arm9 {
+                        writeln!(out, "{}let val = bus.read16(true, {}) as u32;", ind, eff).unwrap();
+                    } else {
+                        writeln!(out, "{}let val = bus.read16_arm7_rot({});", ind, eff).unwrap();
+                    }
                     if do_wb && rn != rd {
                         writeln!(out, "{}cpu.r[{}] = wb_addr;", ind, rn).unwrap();
                     }
@@ -662,7 +666,11 @@ fn emit_arm_insn(out: &mut String, insn: ArmInsn, pc: u32, func: &FunctionInfo, 
                     writeln!(out, "{}cpu.r[{}] = val;", ind, rd).unwrap();
                 }
                 HalfwordOp::Ldrsh => {
-                    writeln!(out, "{}let val = bus.read16({}, {}) as i16 as i32 as u32;", ind, is_arm9, eff).unwrap();
+                    if is_arm9 {
+                        writeln!(out, "{}let val = bus.read16(true, {}) as i16 as i32 as u32;", ind, eff).unwrap();
+                    } else {
+                        writeln!(out, "{}let val = bus.read16_arm7_signed({});", ind, eff).unwrap();
+                    }
                     if do_wb && rn != rd {
                         writeln!(out, "{}cpu.r[{}] = wb_addr;", ind, rn).unwrap();
                     }
@@ -929,8 +937,20 @@ fn emit_thumb_insn(out: &mut String, insn: ThumbInsn, pc: u32, func: &FunctionIn
             match op {
                 0 => writeln!(out, "{}bus.write16({}, addr, cpu.r[{}] as u16);", ind, is_arm9, rd).unwrap(),
                 1 => writeln!(out, "{}cpu.r[{}] = bus.read8({}, addr) as i8 as i32 as u32;", ind, rd, is_arm9).unwrap(),
-                2 => writeln!(out, "{}cpu.r[{}] = bus.read16({}, addr) as u32;", ind, rd, is_arm9).unwrap(),
-                _ => writeln!(out, "{}cpu.r[{}] = bus.read16({}, addr) as i16 as i32 as u32;", ind, rd, is_arm9).unwrap(),
+                2 => {
+                    if is_arm9 {
+                        writeln!(out, "{}cpu.r[{}] = bus.read16(true, addr) as u32;", ind, rd).unwrap();
+                    } else {
+                        writeln!(out, "{}cpu.r[{}] = bus.read16_arm7_rot(addr);", ind, rd).unwrap();
+                    }
+                }
+                _ => {
+                    if is_arm9 {
+                        writeln!(out, "{}cpu.r[{}] = bus.read16(true, addr) as i16 as i32 as u32;", ind, rd).unwrap();
+                    } else {
+                        writeln!(out, "{}cpu.r[{}] = bus.read16_arm7_signed(addr);", ind, rd).unwrap();
+                    }
+                }
             }
             emit_fallthrough(out, ind, next_pc, func);
         }
@@ -947,7 +967,11 @@ fn emit_thumb_insn(out: &mut String, insn: ThumbInsn, pc: u32, func: &FunctionIn
         ThumbInsn::LdrStrHalfImm { load, imm, rb, rd } => {
             writeln!(out, "{}let addr = cpu.r[{}].wrapping_add(0x{:X});", ind, rb, imm).unwrap();
             if load {
-                writeln!(out, "{}cpu.r[{}] = bus.read16({}, addr) as u32;", ind, rd, is_arm9).unwrap();
+                if is_arm9 {
+                    writeln!(out, "{}cpu.r[{}] = bus.read16(true, addr) as u32;", ind, rd).unwrap();
+                } else {
+                    writeln!(out, "{}cpu.r[{}] = bus.read16_arm7_rot(addr);", ind, rd).unwrap();
+                }
             } else {
                 writeln!(out, "{}bus.write16({}, addr, cpu.r[{}] as u16);", ind, is_arm9, rd).unwrap();
             }

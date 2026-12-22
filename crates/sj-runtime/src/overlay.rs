@@ -48,6 +48,16 @@ impl SpeedMode {
         }
     }
 
+    /// Audio playback rate multiplier matching the speed mode (0.0 for Uncapped to mute/drop excess).
+    pub fn audio_rate_multiplier(self) -> f64 {
+        match self {
+            SpeedMode::Normal100 => 1.0,
+            SpeedMode::Fast150 => 1.5,
+            SpeedMode::Fast200 => 2.0,
+            SpeedMode::Uncapped => 0.0,
+        }
+    }
+
     pub fn next(self) -> Self {
         match self {
             SpeedMode::Normal100 => SpeedMode::Fast150,
@@ -283,6 +293,7 @@ impl InputBindings {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserSettings {
     pub scale: u32,
+    pub res_3d: u8,
     pub fullscreen: bool,
     pub side_by_side: bool,
     pub keep_aspect: bool,
@@ -290,7 +301,9 @@ pub struct UserSettings {
     pub show_fps: bool,
     pub volume: u8,
     pub muted: bool,
+    pub spu_interp: bool,
     pub speed: SpeedMode,
+    pub gamepad: bool,
     pub bindings: InputBindings,
 }
 
@@ -298,6 +311,7 @@ impl Default for UserSettings {
     fn default() -> Self {
         Self {
             scale: 2,
+            res_3d: 1,
             fullscreen: false,
             side_by_side: false,
             keep_aspect: true,
@@ -305,7 +319,9 @@ impl Default for UserSettings {
             show_fps: false,
             volume: 100,
             muted: false,
+            spu_interp: true,
             speed: SpeedMode::Normal100,
+            gamepad: true,
             bindings: InputBindings::default(),
         }
     }
@@ -333,6 +349,7 @@ impl UserSettings {
         let mut out = String::new();
         out.push_str("# Strange Journey Native Recomp Configuration\n");
         out.push_str(&format!("scale={}\n", self.scale.clamp(1, 5)));
+        out.push_str(&format!("res_3d={}\n", self.res_3d.clamp(1, 4)));
         out.push_str(&format!("fullscreen={}\n", self.fullscreen));
         out.push_str(&format!("side_by_side={}\n", self.side_by_side));
         out.push_str(&format!("keep_aspect={}\n", self.keep_aspect));
@@ -340,7 +357,9 @@ impl UserSettings {
         out.push_str(&format!("show_fps={}\n", self.show_fps));
         out.push_str(&format!("volume={}\n", self.volume.min(100)));
         out.push_str(&format!("muted={}\n", self.muted));
+        out.push_str(&format!("spu_interp={}\n", self.spu_interp));
         out.push_str(&format!("speed={}\n", self.speed.as_str()));
+        out.push_str(&format!("gamepad={}\n", self.gamepad));
         for btn in ButtonId::ALL {
             out.push_str(&format!(
                 "{}={}\n",
@@ -372,6 +391,11 @@ impl UserSettings {
                 "scale" => {
                     if let Ok(n) = v.parse::<u32>() {
                         s.scale = n.clamp(1, 5);
+                    }
+                }
+                "res_3d" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        s.res_3d = n.clamp(1, 4);
                     }
                 }
                 "fullscreen" => {
@@ -409,9 +433,19 @@ impl UserSettings {
                         s.muted = b;
                     }
                 }
+                "spu_interp" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.spu_interp = b;
+                    }
+                }
                 "speed" => {
                     if let Some(sp) = SpeedMode::parse(v) {
                         s.speed = sp;
+                    }
+                }
+                "gamepad" => {
+                    if let Some(b) = parse_bool(v) {
+                        s.gamepad = b;
                     }
                 }
                 other => {
@@ -435,7 +469,18 @@ impl UserSettings {
     }
 
     pub fn save(&self, path: &Path) {
-        let _ = fs::write(path, self.serialize());
+        let data = self.serialize();
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = std::path::PathBuf::from(tmp_os);
+        if fs::write(&tmp_path, &data).is_ok() {
+            if fs::rename(&tmp_path, path).is_err() {
+                let _ = fs::write(path, &data);
+                let _ = fs::remove_file(&tmp_path);
+            }
+        } else {
+            let _ = fs::write(path, &data);
+        }
     }
 }
 
@@ -689,7 +734,11 @@ pub enum OverlayAction {
     None,
     Close,
     ApplyVideo,
+    ApplyAudio,
     FlushSave,
+    QuickSave,
+    QuickLoad,
+    SoftReset,
     Screenshot,
     SettingsChanged,
 }
@@ -717,11 +766,12 @@ pub struct SettingsOverlay {
     pub selected: usize,
     pub rebinding: Option<ButtonId>,
     pub status_msg: Option<(String, Instant)>,
+    scroll_offset: usize,
     hovered_tab: Option<usize>,
     hovered_row: Option<usize>,
     panel_rect: Rect,
     tab_rects: [Rect; 3],
-    row_rects: Vec<Rect>,
+    row_rects: Vec<(usize, Rect)>,
 }
 
 impl Default for SettingsOverlay {
@@ -738,6 +788,7 @@ impl SettingsOverlay {
             selected: 0,
             rebinding: None,
             status_msg: None,
+            scroll_offset: 0,
             hovered_tab: None,
             hovered_row: None,
             panel_rect: Rect::default(),
@@ -757,11 +808,22 @@ impl SettingsOverlay {
         self.status_msg = Some((msg.to_string(), Instant::now()));
     }
 
+    /// Clears expired status toast (> 3s) and returns true if a redraw is needed.
+    pub fn tick_status(&mut self) -> bool {
+        if let Some((_, when)) = self.status_msg {
+            if when.elapsed() >= Duration::from_secs(3) {
+                self.status_msg = None;
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn row_count(tab: OverlayTab) -> usize {
         match tab {
-            OverlayTab::Video => 8,    // Scale, Mode, Layout, Aspect, Filter, FPS, Screenshot, Resume
-            OverlayTab::Audio => 5,    // Volume, Mute, Speed, Flush Save, Resume
-            OverlayTab::Controls => 13, // 12 buttons + Reset Defaults
+            OverlayTab::Video => 10,    // Scale, 3D Res, Mode, Layout, Aspect, Filter, FPS, Screenshot, Soft Reset, Resume
+            OverlayTab::Audio => 8,     // Volume, Mute, Audio Filter, Speed, Quick Save, Quick Load, Flush Save, Resume
+            OverlayTab::Controls => 15, // Gamepad + 12 buttons + Reset Defaults + Resume
         }
     }
 
@@ -770,6 +832,7 @@ impl SettingsOverlay {
         if self.selected >= count {
             self.selected = count.saturating_sub(1);
         }
+        self.scroll_offset = 0;
     }
 
     pub fn handle_key(&mut self, code: KeyCode, settings: &mut UserSettings) -> OverlayAction {
@@ -777,6 +840,13 @@ impl SettingsOverlay {
             if code == KeyCode::Escape {
                 self.rebinding = None;
                 self.set_status("Rebind cancelled");
+                return OverlayAction::None;
+            }
+            if matches!(
+                code,
+                KeyCode::Tab | KeyCode::F1 | KeyCode::F5 | KeyCode::F8 | KeyCode::F12 | KeyCode::Pause
+            ) {
+                self.set_status("Reserved hotkey");
                 return OverlayAction::None;
             }
             if keycode_to_str(code) == "Unknown" {
@@ -834,17 +904,17 @@ impl SettingsOverlay {
             }
         }
         let mut h_row = None;
-        for (i, r) in self.row_rects.iter().enumerate() {
+        for &(row_idx, r) in &self.row_rects {
             if r.contains(px, py) {
-                h_row = Some(i);
+                h_row = Some(row_idx);
                 break;
             }
         }
         let changed = h_tab != self.hovered_tab || h_row != self.hovered_row;
         self.hovered_tab = h_tab;
         self.hovered_row = h_row;
-        if let Some(i) = h_row {
-            self.selected = i;
+        if let Some(row_idx) = h_row {
+            self.selected = row_idx;
         }
         changed
     }
@@ -867,20 +937,23 @@ impl SettingsOverlay {
                 return OverlayAction::None;
             }
         }
-        for (i, r) in self.row_rects.iter().enumerate() {
+        for &(row_idx, r) in &self.row_rects {
             if r.contains(px, py) {
-                self.selected = i;
+                self.selected = row_idx;
                 // Clicking left/right half of a value cell decrements/increments numeric/enum rows
                 let rel_x = px - r.x as f64;
                 let is_adjust_row = matches!(
-                    (self.tab, i),
-                    (OverlayTab::Video, 0) | (OverlayTab::Audio, 0) | (OverlayTab::Audio, 2)
+                    (self.tab, row_idx),
+                    (OverlayTab::Video, 0)
+                        | (OverlayTab::Video, 1)
+                        | (OverlayTab::Audio, 0)
+                        | (OverlayTab::Audio, 3)
                 );
                 if is_adjust_row && rel_x > r.w as f64 * 0.52 {
                     let dir = if rel_x < r.w as f64 * 0.76 { -1 } else { 1 };
-                    return self.adjust_row(i, dir, settings);
+                    return self.adjust_row(row_idx, dir, settings);
                 }
-                return self.activate_row(i, settings);
+                return self.activate_row(row_idx, settings);
             }
         }
         if !self.panel_rect.contains(px, py) {
@@ -896,29 +969,42 @@ impl SettingsOverlay {
                 let next = (settings.scale as i32 + dir).clamp(1, 5) as u32;
                 if next != settings.scale {
                     settings.scale = next;
-                    let (w, h) = settings.logical_dims();
-                    self.set_status(&format!("Resolution: {}x{}", w, h));
+                    if settings.fullscreen {
+                        self.set_status("Scale saved (applies when Windowed)");
+                    } else {
+                        let (w, h) = settings.logical_dims();
+                        self.set_status(&format!("Resolution: {}x{}", w, h));
+                    }
                     return OverlayAction::ApplyVideo;
                 }
                 OverlayAction::None
             }
             (OverlayTab::Video, 1) => {
+                let next = (settings.res_3d as i32 + dir).clamp(1, 4) as u8;
+                if next != settings.res_3d {
+                    settings.res_3d = next;
+                    self.set_status(&format!("3D Internal: {}x ({}x{})", next, 256 * next as u32, 192 * next as u32));
+                    return OverlayAction::ApplyVideo;
+                }
+                OverlayAction::None
+            }
+            (OverlayTab::Video, 2) => {
                 settings.fullscreen = !settings.fullscreen;
                 OverlayAction::ApplyVideo
             }
-            (OverlayTab::Video, 2) => {
+            (OverlayTab::Video, 3) => {
                 settings.side_by_side = !settings.side_by_side;
                 OverlayAction::ApplyVideo
             }
-            (OverlayTab::Video, 3) => {
+            (OverlayTab::Video, 4) => {
                 settings.keep_aspect = !settings.keep_aspect;
                 OverlayAction::SettingsChanged
             }
-            (OverlayTab::Video, 4) => {
+            (OverlayTab::Video, 5) => {
                 settings.bilinear = !settings.bilinear;
                 OverlayAction::SettingsChanged
             }
-            (OverlayTab::Video, 5) => {
+            (OverlayTab::Video, 6) => {
                 settings.show_fps = !settings.show_fps;
                 OverlayAction::SettingsChanged
             }
@@ -935,11 +1021,19 @@ impl SettingsOverlay {
                 OverlayAction::SettingsChanged
             }
             (OverlayTab::Audio, 2) => {
+                settings.spu_interp = !settings.spu_interp;
+                OverlayAction::ApplyAudio
+            }
+            (OverlayTab::Audio, 3) => {
                 settings.speed = if dir >= 0 {
                     settings.speed.next()
                 } else {
                     settings.speed.prev()
                 };
+                OverlayAction::SettingsChanged
+            }
+            (OverlayTab::Controls, 0) => {
+                settings.gamepad = !settings.gamepad;
                 OverlayAction::SettingsChanged
             }
             _ => OverlayAction::None,
@@ -949,21 +1043,35 @@ impl SettingsOverlay {
     fn activate_row(&mut self, row: usize, settings: &mut UserSettings) -> OverlayAction {
         match (self.tab, row) {
             (OverlayTab::Video, 0) => {
-                settings.scale = if settings.scale >= 5 {
-                    1
+                settings.scale = if settings.scale >= 5 { 1 } else { settings.scale + 1 };
+                if settings.fullscreen {
+                    self.set_status("Scale saved (applies when Windowed)");
                 } else {
-                    settings.scale + 1
-                };
-                let (w, h) = settings.logical_dims();
-                self.set_status(&format!("Resolution: {}x{}", w, h));
+                    let (w, h) = settings.logical_dims();
+                    self.set_status(&format!("Resolution: {}x{}", w, h));
+                }
                 OverlayAction::ApplyVideo
             }
-            (OverlayTab::Video, 1..=5) => self.adjust_row(row, 1, settings),
-            (OverlayTab::Video, 6) => {
+            (OverlayTab::Video, 1) => {
+                settings.res_3d = if settings.res_3d >= 4 { 1 } else { settings.res_3d + 1 };
+                self.set_status(&format!(
+                    "3D Internal: {}x ({}x{})",
+                    settings.res_3d,
+                    256 * settings.res_3d as u32,
+                    192 * settings.res_3d as u32
+                ));
+                OverlayAction::ApplyVideo
+            }
+            (OverlayTab::Video, 2..=6) => self.adjust_row(row, 1, settings),
+            (OverlayTab::Video, 7) => {
                 self.set_status("Screenshot saved!");
                 OverlayAction::Screenshot
             }
-            (OverlayTab::Video, 7) => {
+            (OverlayTab::Video, 8) => {
+                self.open = false;
+                OverlayAction::SoftReset
+            }
+            (OverlayTab::Video, 9) => {
                 self.open = false;
                 OverlayAction::Close
             }
@@ -975,25 +1083,32 @@ impl SettingsOverlay {
                 };
                 OverlayAction::SettingsChanged
             }
-            (OverlayTab::Audio, 1..=2) => self.adjust_row(row, 1, settings),
-            (OverlayTab::Audio, 3) => {
+            (OverlayTab::Audio, 1..=3) => self.adjust_row(row, 1, settings),
+            (OverlayTab::Audio, 4) => OverlayAction::QuickSave,
+            (OverlayTab::Audio, 5) => OverlayAction::QuickLoad,
+            (OverlayTab::Audio, 6) => {
                 self.set_status("Save flushed to .sav");
                 OverlayAction::FlushSave
             }
-            (OverlayTab::Audio, 4) => {
+            (OverlayTab::Audio, 7) => {
                 self.open = false;
                 OverlayAction::Close
             }
-            (OverlayTab::Controls, i) if i < ButtonId::ALL.len() => {
-                let btn = ButtonId::ALL[i];
+            (OverlayTab::Controls, 0) => self.adjust_row(0, 1, settings),
+            (OverlayTab::Controls, i) if i >= 1 && i <= ButtonId::ALL.len() => {
+                let btn = ButtonId::ALL[i - 1];
                 self.rebinding = Some(btn);
                 self.set_status(&format!("Press key for {} (Esc cancels)", btn.label()));
                 OverlayAction::None
             }
-            (OverlayTab::Controls, 12) => {
+            (OverlayTab::Controls, 13) => {
                 settings.bindings = InputBindings::default();
                 self.set_status("Controls reset to defaults");
                 OverlayAction::SettingsChanged
+            }
+            (OverlayTab::Controls, 14) => {
+                self.open = false;
+                OverlayAction::Close
             }
             _ => OverlayAction::None,
         }
@@ -1022,22 +1137,30 @@ impl SettingsOverlay {
         let char_w = 8 * ui_scale;
         let char_h = 8 * ui_scale;
 
-        let panel_w = (w.saturating_sub(24 * ui_scale)).min(310 * ui_scale).max(200);
+        let panel_w = w
+            .saturating_sub(24 * ui_scale)
+            .min(310 * ui_scale)
+            .max(200)
+            .min(w.saturating_sub(8));
         let header_h = 22 * ui_scale;
         let tab_h = 18 * ui_scale;
         let footer_h = 18 * ui_scale;
         let count = Self::row_count(self.tab);
         let row_h = if self.tab == OverlayTab::Controls {
-            (13 * ui_scale).min((h.saturating_sub(header_h + tab_h + footer_h + 44 * ui_scale)) / count.max(1)).max(11)
+            (13 * ui_scale)
+                .min(h.saturating_sub(header_h + tab_h + footer_h + 44 * ui_scale) / count.max(1))
+                .max(11)
         } else {
-            (18 * ui_scale).min((h.saturating_sub(header_h + tab_h + footer_h + 44 * ui_scale)) / count.max(1)).max(14)
+            (18 * ui_scale)
+                .min(h.saturating_sub(header_h + tab_h + footer_h + 44 * ui_scale) / count.max(1))
+                .max(14)
         };
         let body_pad = 6 * ui_scale;
         let status_h = 14 * ui_scale;
         let panel_h = (header_h + tab_h + body_pad * 2 + count * row_h + status_h + footer_h)
             .min(h.saturating_sub(8));
-        let px0 = (w - panel_w) / 2;
-        let py0 = (h - panel_h) / 2;
+        let px0 = w.saturating_sub(panel_w) / 2;
+        let py0 = h.saturating_sub(panel_h) / 2;
         self.panel_rect = Rect {
             x: px0,
             y: py0,
@@ -1121,28 +1244,45 @@ impl SettingsOverlay {
             255,
         );
 
-        // Body rows
+        // Body rows (with vertical scrolling when viewport height is tight, e.g. 512x192)
         let body_y = tab_y + tab_h + ui_scale + body_pad;
+        let body_bottom = py0 + panel_h.saturating_sub(footer_h + status_h + ui_scale);
+        let max_visible = (body_bottom.saturating_sub(body_y) / row_h.max(1)).max(1);
+        if self.selected < self.scroll_offset {
+            self.scroll_offset = self.selected;
+        } else if self.selected >= self.scroll_offset + max_visible {
+            self.scroll_offset = self.selected + 1 - max_visible;
+        }
+        let max_scroll = count.saturating_sub(max_visible);
+        if self.scroll_offset > max_scroll {
+            self.scroll_offset = max_scroll;
+        }
+
         let row_x = px0 + 6 * ui_scale;
         let row_w = panel_w.saturating_sub(12 * ui_scale);
         self.row_rects.clear();
 
         let (lw, lh) = settings.logical_dims();
-        for i in 0..count {
-            let ry = body_y + i * row_h;
-            if ry + row_h > py0 + panel_h.saturating_sub(footer_h) {
+        let end_idx = (self.scroll_offset + max_visible).min(count);
+        for (vis_idx, i) in (self.scroll_offset..end_idx).enumerate() {
+            let ry = body_y + vis_idx * row_h;
+            if ry + row_h > body_bottom {
                 break;
             }
-            self.row_rects.push(Rect {
-                x: row_x,
-                y: ry,
-                w: row_w,
-                h: row_h,
-            });
+            self.row_rects.push((
+                i,
+                Rect {
+                    x: row_x,
+                    y: ry,
+                    w: row_w,
+                    h: row_h,
+                },
+            ));
             let sel = i == self.selected;
             let is_rebind = self.tab == OverlayTab::Controls
-                && i < ButtonId::ALL.len()
-                && self.rebinding == Some(ButtonId::ALL[i]);
+                && i >= 1
+                && i <= ButtonId::ALL.len()
+                && self.rebinding == Some(ButtonId::ALL[i - 1]);
             if is_rebind {
                 fill_rect(buf, w, h, row_x, ry, row_w, row_h.saturating_sub(1), 0x6E3B0A, 255);
                 stroke_rect(buf, w, h, row_x, ry, row_w, row_h.saturating_sub(1), 1, 0xFFB84D);
@@ -1160,32 +1300,38 @@ impl SettingsOverlay {
                     false,
                 ),
                 (OverlayTab::Video, 1) => (
+                    "3D Internal".to_string(),
+                    format!("< {}x >", settings.res_3d.clamp(1, 4)),
+                    false,
+                ),
+                (OverlayTab::Video, 2) => (
                     "Display".to_string(),
                     if settings.fullscreen { "Fullscreen" } else { "Windowed" }.to_string(),
                     false,
                 ),
-                (OverlayTab::Video, 2) => (
+                (OverlayTab::Video, 3) => (
                     "Layout".to_string(),
                     if settings.side_by_side { "Side-by-Side" } else { "Stacked" }.to_string(),
                     false,
                 ),
-                (OverlayTab::Video, 3) => (
+                (OverlayTab::Video, 4) => (
                     "Aspect".to_string(),
                     if settings.keep_aspect { "Keep (Fit)" } else { "Stretch" }.to_string(),
                     false,
                 ),
-                (OverlayTab::Video, 4) => (
+                (OverlayTab::Video, 5) => (
                     "Filter".to_string(),
                     if settings.bilinear { "Bilinear" } else { "Nearest" }.to_string(),
                     false,
                 ),
-                (OverlayTab::Video, 5) => (
+                (OverlayTab::Video, 6) => (
                     "FPS Counter".to_string(),
                     if settings.show_fps { "On" } else { "Off" }.to_string(),
                     false,
                 ),
-                (OverlayTab::Video, 6) => ("Take Screenshot".to_string(), String::new(), true),
-                (OverlayTab::Video, 7) => ("Resume Game".to_string(), String::new(), true),
+                (OverlayTab::Video, 7) => ("Take Screenshot".to_string(), String::new(), true),
+                (OverlayTab::Video, 8) => ("Soft Reset".to_string(), String::new(), true),
+                (OverlayTab::Video, 9) => ("Resume Game".to_string(), String::new(), true),
 
                 (OverlayTab::Audio, 0) => (
                     "Volume".to_string(),
@@ -1198,15 +1344,27 @@ impl SettingsOverlay {
                     false,
                 ),
                 (OverlayTab::Audio, 2) => (
+                    "Audio Filter".to_string(),
+                    if settings.spu_interp { "Linear" } else { "Nearest" }.to_string(),
+                    false,
+                ),
+                (OverlayTab::Audio, 3) => (
                     "Game Speed".to_string(),
                     format!("< {} >", settings.speed.label()),
                     false,
                 ),
-                (OverlayTab::Audio, 3) => ("Flush Save (.sav)".to_string(), String::new(), true),
-                (OverlayTab::Audio, 4) => ("Resume Game".to_string(), String::new(), true),
+                (OverlayTab::Audio, 4) => ("Quick Save (F5)".to_string(), String::new(), true),
+                (OverlayTab::Audio, 5) => ("Quick Load (F8)".to_string(), String::new(), true),
+                (OverlayTab::Audio, 6) => ("Flush Save (.sav)".to_string(), String::new(), true),
+                (OverlayTab::Audio, 7) => ("Resume Game".to_string(), String::new(), true),
 
-                (OverlayTab::Controls, idx) if idx < ButtonId::ALL.len() => {
-                    let btn = ButtonId::ALL[idx];
+                (OverlayTab::Controls, 0) => (
+                    "Gamepad".to_string(),
+                    if settings.gamepad { "Enabled" } else { "Disabled" }.to_string(),
+                    false,
+                ),
+                (OverlayTab::Controls, idx) if idx >= 1 && idx <= ButtonId::ALL.len() => {
+                    let btn = ButtonId::ALL[idx - 1];
                     let val = if self.rebinding == Some(btn) {
                         "[Press key...]".to_string()
                     } else {
@@ -1214,7 +1372,8 @@ impl SettingsOverlay {
                     };
                     (btn.label().to_string(), val, false)
                 }
-                (OverlayTab::Controls, 12) => ("Reset Defaults".to_string(), String::new(), true),
+                (OverlayTab::Controls, 13) => ("Reset Defaults".to_string(), String::new(), true),
+                (OverlayTab::Controls, 14) => ("Resume Game".to_string(), String::new(), true),
                 _ => (String::new(), String::new(), false),
             };
 
@@ -1269,6 +1428,22 @@ impl SettingsOverlay {
             ui_scale,
         );
     }
+}
+
+pub fn draw_paused_badge(buf: &mut [u32], w: usize, h: usize) {
+    if w < 120 || h < 48 || buf.len() < w * h {
+        return;
+    }
+    let scale = (w.min(h) / 360).clamp(1, 2);
+    let label = "PAUSED (P)";
+    let pad = 6 * scale;
+    let bw = label.len() * 8 * scale + pad * 2;
+    let bh = 8 * scale + pad * 2;
+    let x0 = w.saturating_sub(bw) / 2;
+    let y0 = h.saturating_sub(bh) / 2;
+    fill_rect(buf, w, h, x0, y0, bw, bh, 0x0A1424, 225);
+    stroke_rect(buf, w, h, x0, y0, bw, bh, scale, 0x28A8E8);
+    draw_text(buf, w, h, x0 + pad, y0 + pad, label, 0x78ECFF, scale);
 }
 
 pub fn draw_fps_badge(buf: &mut [u32], w: usize, h: usize, fps: f64) {
@@ -1486,7 +1661,10 @@ mod tests {
     fn test_settings_roundtrip() {
         let mut s = UserSettings::default();
         s.scale = 4;
+        s.res_3d = 3;
         s.fullscreen = true;
+        s.spu_interp = false;
+        s.gamepad = false;
         s.side_by_side = true;
         s.keep_aspect = false;
         s.bilinear = true;
@@ -1510,7 +1688,7 @@ mod tests {
         let mut settings = UserSettings::default();
         overlay.open = true;
         overlay.tab = OverlayTab::Controls;
-        overlay.selected = 4; // Button A (default Z)
+        overlay.selected = 5; // Button A (row 0 = Gamepad, rows 1..=12 = buttons)
         assert_eq!(overlay.handle_key(KeyCode::Enter, &mut settings), OverlayAction::None);
         assert_eq!(overlay.rebinding, Some(ButtonId::A));
 
@@ -1538,7 +1716,7 @@ mod tests {
         let mut overlay = SettingsOverlay::new();
         let settings = UserSettings::default();
         overlay.open = true;
-        for (w, h) in [(256, 384), (512, 768), (1280, 720), (1920, 1080)] {
+        for (w, h) in [(150, 200), (256, 384), (512, 192), (512, 768), (1280, 720), (1920, 1080)] {
             let mut buf = vec![0x0010_2030u32; w * h];
             for tab in OverlayTab::ALL {
                 overlay.tab = tab;

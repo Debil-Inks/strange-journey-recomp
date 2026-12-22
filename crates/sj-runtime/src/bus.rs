@@ -356,6 +356,7 @@ pub struct Bus {
     pub dispstat7: u16,
     pub vcount: u16,
     pub keyinput: u16,  // active low (0x03FF = all released)
+    pub keycnt: u16,    // 0x04000132 keypad IRQ control
     pub extkeyin: u16,  // active low (0x007F = all released)
     pub powcnt1: u16,
     pub powcnt2: u16,
@@ -365,7 +366,6 @@ pub struct Bus {
 
     // Active ARM9 overlay tracking
     pub active_ov9: Option<u32>,
-    pub ov9_ram_addr: u32,
     pub ov9_meta: Vec<OverlayMeta>,
     pub ov9_watch_start: usize,
     pub ov9_watch_end: usize,
@@ -388,7 +388,75 @@ pub struct Bus {
 }
 
 impl Bus {
+    fn compute_ov9_metadata(overlays: &[sj_nds::OverlayImage]) -> (Vec<OverlayMeta>, usize, usize) {
+        if overlays.is_empty() {
+            return (Vec::new(), usize::MAX, 0);
+        }
+        let min_ov_len = overlays.iter().map(|ov| ov.data.len()).min().unwrap_or(0);
+        let default_off = if min_ov_len >= 0x38 {
+            (min_ov_len - 0x34) & !3
+        } else {
+            0
+        };
+
+        // Pick a signature offset near the tail (unaffected by in-place DS-Protect header decryption)
+        // that produces distinct non-zero 8-byte signatures across all overlays.
+        let mut rel_sig_off = default_off;
+        if overlays.len() > 1 && min_ov_len >= 8 {
+            let mut candidate = default_off.min((min_ov_len - 8) & !3);
+            loop {
+                let mut unique = true;
+                for i in 0..overlays.len() {
+                    let si = &overlays[i].data[candidate..candidate + 8];
+                    if si.iter().all(|&b| b == 0) {
+                        unique = false;
+                        break;
+                    }
+                    for j in (i + 1)..overlays.len() {
+                        if si == &overlays[j].data[candidate..candidate + 8] {
+                            unique = false;
+                            break;
+                        }
+                    }
+                    if !unique {
+                        break;
+                    }
+                }
+                if unique {
+                    rel_sig_off = candidate;
+                    break;
+                }
+                if candidate < 4 {
+                    break;
+                }
+                candidate -= 4;
+            }
+        }
+
+        let mut meta = Vec::with_capacity(overlays.len());
+        let mut watch_start = usize::MAX;
+        let mut watch_end = 0usize;
+        for ov in overlays {
+            let mut sig = [0u8; 8];
+            let sig_len = ov.data.len().saturating_sub(rel_sig_off).min(8);
+            if sig_len > 0 {
+                sig[..sig_len].copy_from_slice(&ov.data[rel_sig_off..rel_sig_off + sig_len]);
+            }
+            let sig_ram_off = ((ov.ram_addr & 0x003F_FFFF) as usize).saturating_add(rel_sig_off);
+            watch_start = watch_start.min(sig_ram_off);
+            watch_end = watch_end.max(sig_ram_off.saturating_add(sig_len));
+            meta.push(OverlayMeta {
+                id: ov.id,
+                sig_ram_off,
+                sig,
+                sig_len,
+            });
+        }
+        (meta, watch_start, watch_end)
+    }
+
     pub fn new(rom: &NdsRom, save_path: Option<PathBuf>) -> Self {
+        let (ov9_meta, ov9_watch_start, ov9_watch_end) = Self::compute_ov9_metadata(&rom.arm9_overlays);
         let mut bus = Self {
             main_ram: vec![0u8; 4 * 1024 * 1024],
             itcm: vec![0u8; 32 * 1024],
@@ -423,6 +491,7 @@ impl Bus {
             dispstat7: 0,
             vcount: 0,
             keyinput: 0x03FF,
+            keycnt: 0,
             extkeyin: 0x007F,
             powcnt1: 0x820F,
             powcnt2: 0x0001,
@@ -430,81 +499,9 @@ impl Bus {
             postflg9: 1,
             postflg7: 1,
             active_ov9: None,
-            ov9_ram_addr: rom
-                .arm9_overlays
-                .first()
-                .map(|ov| ov.ram_addr)
-                .unwrap_or(0x0217_6EA0),
-            ov9_meta: {
-                let min_ov_len = rom
-                    .arm9_overlays
-                    .iter()
-                    .map(|ov| ov.data.len())
-                    .min()
-                    .unwrap_or(0);
-                let rel_sig_off = if min_ov_len >= 0x38 {
-                    (min_ov_len - 0x34) & !3
-                } else {
-                    0
-                };
-                rom.arm9_overlays
-                    .iter()
-                    .map(|ov| {
-                        let mut sig = [0u8; 8];
-                        let sig_len = ov.data.len().saturating_sub(rel_sig_off).min(8);
-                        if sig_len > 0 {
-                            sig[..sig_len].copy_from_slice(&ov.data[rel_sig_off..rel_sig_off + sig_len]);
-                        }
-                        OverlayMeta {
-                            id: ov.id,
-                            sig_ram_off: ((ov.ram_addr & 0x003F_FFFF) as usize) + rel_sig_off,
-                            sig,
-                            sig_len,
-                        }
-                    })
-                    .collect()
-            },
-            ov9_watch_start: {
-                let min_ov_len = rom
-                    .arm9_overlays
-                    .iter()
-                    .map(|ov| ov.data.len())
-                    .min()
-                    .unwrap_or(0);
-                let rel_sig_off = if min_ov_len >= 0x38 {
-                    (min_ov_len - 0x34) & !3
-                } else {
-                    0
-                };
-                rom.arm9_overlays
-                    .iter()
-                    .map(|ov| ((ov.ram_addr & 0x003F_FFFF) as usize) + rel_sig_off)
-                    .min()
-                    .unwrap_or(usize::MAX)
-            },
-            ov9_watch_end: {
-                let min_ov_len = rom
-                    .arm9_overlays
-                    .iter()
-                    .map(|ov| ov.data.len())
-                    .min()
-                    .unwrap_or(0);
-                let rel_sig_off = if min_ov_len >= 0x38 {
-                    (min_ov_len - 0x34) & !3
-                } else {
-                    0
-                };
-                rom.arm9_overlays
-                    .iter()
-                    .map(|ov| {
-                        let sig_len = ov.data.len().saturating_sub(rel_sig_off).min(8);
-                        ((ov.ram_addr & 0x003F_FFFF) as usize)
-                            .saturating_add(rel_sig_off)
-                            .saturating_add(sig_len)
-                    })
-                    .max()
-                    .unwrap_or(0)
-            },
+            ov9_meta,
+            ov9_watch_start,
+            ov9_watch_end,
             ipc: Ipc::new(),
             dma9: DmaController::new(),
             dma7: DmaController::new(),
@@ -633,6 +630,27 @@ impl Bus {
         }
     }
 
+    pub fn check_key_irq(&mut self) {
+        if (self.keycnt & (1 << 14)) == 0 {
+            return;
+        }
+        let mask = self.keycnt & 0x03FF;
+        if mask == 0 {
+            return;
+        }
+        let pressed = (!self.keyinput) & 0x03FF;
+        let and_mode = (self.keycnt & (1 << 15)) != 0;
+        let hit = if and_mode {
+            (pressed & mask) == mask
+        } else {
+            (pressed & mask) != 0
+        };
+        if hit {
+            self.request_irq(true, 12);
+            self.request_irq(false, 12);
+        }
+    }
+
     pub fn set_touch(&mut self, x: u16, y: u16, down: bool) {
         self.spi.touch_x = x;
         self.spi.touch_y = y;
@@ -710,6 +728,25 @@ impl Bus {
             }
             0x07 => Self::read_le16(&self.oam[..], (addr & 0x7FE) as usize),
             _ => 0,
+        }
+    }
+
+    /// ARMv4T (ARM7) LDRH: unaligned halfword reads rotate right by 8 bits.
+    pub fn read16_arm7_rot(&mut self, addr: u32) -> u32 {
+        let val = self.read16(false, addr & !1) as u32;
+        if (addr & 1) != 0 {
+            val.rotate_right(8)
+        } else {
+            val
+        }
+    }
+
+    /// ARMv4T (ARM7) LDRSH: unaligned signed halfword reads sign-extend the addressed byte.
+    pub fn read16_arm7_signed(&mut self, addr: u32) -> u32 {
+        if (addr & 1) != 0 {
+            self.read8(false, addr) as i8 as i32 as u32
+        } else {
+            self.read16(false, addr) as i16 as i32 as u32
         }
     }
 
@@ -1147,6 +1184,7 @@ impl Bus {
             0x0400_010C => self.timer_ref(is_arm9).read_counter(3),
             0x0400_010E => self.timer_ref(is_arm9).read_cnt(3),
             0x0400_0130 => self.keyinput,
+            0x0400_0132 => self.keycnt,
             0x0400_0136 if !is_arm9 => self.extkeyin,
             0x0400_0180 => self.ipc.read_sync(is_arm9),
             0x0400_0184 => self.ipc.read_fifocnt(is_arm9),
@@ -1216,7 +1254,7 @@ impl Bus {
                 let t = self.timer_ref(is_arm9);
                 (t.read_counter(idx) as u32) | ((t.read_cnt(idx) as u32) << 16)
             }
-            0x0400_0130 => self.keyinput as u32,
+            0x0400_0130 => (self.keyinput as u32) | ((self.keycnt as u32) << 16),
             0x0400_0180 => self.ipc.read_sync(is_arm9) as u32,
             0x0400_0184 => self.ipc.read_fifocnt(is_arm9) as u32,
             0x0400_01A0 => (self.card.read_auxspicnt() as u32) | ((self.card.read_auxspidata() as u32) << 16),
@@ -1277,6 +1315,10 @@ impl Bus {
             0x0400_010A => self.timer_mut(is_arm9).write_cnt(2, val),
             0x0400_010C => self.timer_mut(is_arm9).write_reload(3, val),
             0x0400_010E => self.timer_mut(is_arm9).write_cnt(3, val),
+            0x0400_0132 => {
+                self.keycnt = val;
+                self.check_key_irq();
+            }
             0x0400_0180 => {
                 if self.ipc.write_sync(is_arm9, val) {
                     self.request_irq(!is_arm9, 16);
@@ -1342,6 +1384,10 @@ impl Bus {
                     self.gx.write_io(0x060, val, mask);
                     return;
                 }
+                if addr == 0x0400_0068 {
+                    self.ppu.push_mmem_fifo(val);
+                    return;
+                }
                 self.ppu.write_io(0, addr - 0x0400_0000, val, mask);
                 return;
             }
@@ -1397,6 +1443,13 @@ impl Bus {
                 }
                 if (mask & 0xFFFF_0000) != 0 {
                     self.timer_mut(is_arm9).write_cnt(idx, (val >> 16) as u16);
+                }
+            }
+            0x0400_0130 => {
+                if (mask & 0xFFFF_0000) != 0 {
+                    let hi_mask = (mask >> 16) as u16;
+                    self.keycnt = (self.keycnt & !hi_mask) | (((val >> 16) as u16) & hi_mask);
+                    self.check_key_irq();
                 }
             }
             0x0400_01A0 => {

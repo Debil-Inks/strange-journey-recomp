@@ -60,6 +60,7 @@ impl Emulator {
     pub fn set_keys(&mut self, key_pressed: u16, ext_pressed: u16) {
         self.bus.keyinput = (!key_pressed) & 0x03FF;
         self.bus.extkeyin = (self.bus.extkeyin & !0x0003) | ((!ext_pressed) & 0x0003);
+        self.bus.check_key_irq();
     }
 
     pub fn set_touch(&mut self, pos: Option<(u8, u8)>) {
@@ -114,6 +115,66 @@ impl Emulator {
         self.bus.card.flush_save();
     }
 
+    pub fn set_3d_scale(&mut self, scale: usize) {
+        self.bus.gx.set_res_scale(scale);
+    }
+
+    pub fn set_spu_linear_interp(&mut self, enabled: bool) {
+        self.bus.spu.linear_interp = enabled;
+    }
+
+    pub fn save_state(&self) -> Vec<u8> {
+        crate::savestate::serialize(self)
+    }
+
+    pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
+        crate::savestate::deserialize(self, data)
+    }
+
+    pub fn save_state_to_file(&self, path: &std::path::Path) -> Result<(), String> {
+        let data = self.save_state();
+        let mut tmp_os = path.as_os_str().to_os_string();
+        tmp_os.push(".tmp");
+        let tmp_path = PathBuf::from(tmp_os);
+        std::fs::write(&tmp_path, &data)
+            .map_err(|e| format!("Failed to write temp state: {e}"))?;
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            std::fs::write(path, &data)
+                .map_err(|e2| format!("Failed to save state (rename: {e}, write: {e2})"))?;
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        Ok(())
+    }
+
+    pub fn load_state_from_file(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let data = std::fs::read(path)
+            .map_err(|e| format!("Failed to read save state '{}': {e}", path.display()))?;
+        self.load_state(&data)
+    }
+
+    /// Soft-resets both CPUs and hardware bus from the loaded ROM image while preserving SRAM/EEPROM save data.
+    pub fn soft_reset(&mut self) -> Result<(), String> {
+        self.bus.card.flush_save();
+        let rom = NdsRom::from_bytes(self.bus.card.rom.clone())?;
+        let save_path = self.bus.card.save_path.clone();
+        let saved_data = self.bus.card.save_data.clone();
+        let res_scale = self.bus.gx.res_scale;
+        let linear_interp = self.bus.spu.linear_interp;
+
+        self.arm9 = Cpu::new(true);
+        self.arm7 = Cpu::new(false);
+        self.arm9.r[15] = rom.header.arm9_entry;
+        self.arm7.r[15] = rom.header.arm7_entry;
+        self.bus = Bus::new(&rom, save_path);
+        self.bus.card.save_data = saved_data;
+        self.bus.gx.set_res_scale(res_scale);
+        self.bus.spu.linear_interp = linear_interp;
+        self.frame_count = 0;
+        self.arm9_irqs = 0;
+        self.arm7_irqs = 0;
+        Ok(())
+    }
+
     pub fn step_frame(&mut self) -> Result<(), String> {
         let mut spu_acc: u32 = 0;
         for y in 0..SCANLINES_PER_FRAME {
@@ -126,6 +187,7 @@ impl Emulator {
             if y == VISIBLE_SCANLINES {
                 // Latch completed framebuffers BEFORE VBlank handler modifies POWCNT1/DISPCNT
                 self.bus.ppu.latch_frame();
+                self.bus.gx.latch_frame();
 
                 self.bus.dispstat9 |= 1 << 0; // VBlank flag
                 self.bus.dispstat7 |= 1 << 0;
@@ -151,6 +213,14 @@ impl Emulator {
             // Clear HBlank flag during active scanline
             self.bus.dispstat9 &= !(1 << 1);
             self.bus.dispstat7 &= !(1 << 1);
+
+            if y < VISIBLE_SCANLINES {
+                self.bus.trigger_dma(true, DmaTrigger::StartOfDisplay);
+                if self.bus.ppu.engine_a_disp_mode() == 3 {
+                    self.bus.ppu.clear_mmem_fifo();
+                    self.bus.trigger_dma(true, DmaTrigger::MainMemDisplay);
+                }
+            }
 
             // Run active portion of scanline (interleaved in fine slices for tight ARM9/ARM7 IPC sync)
             for _ in 0..24 {
@@ -385,6 +455,53 @@ impl Emulator {
         }
     }
 
+    fn format_uncompiled_diag(&mut self, is_arm9: bool, pc: u32) -> String {
+        let region = if is_arm9 && self.bus.itcm_enabled && pc < self.bus.itcm_size {
+            "ITCM"
+        } else if (pc >> 24) == 0x02 {
+            if self.bus.active_ov9.is_some() && pc >= 0x0217_6EA0 {
+                "MainRAM/OV9"
+            } else {
+                "MainRAM"
+            }
+        } else if (pc >> 24) == 0x03 {
+            if pc >= 0x0380_0000 { "ARM7_WRAM" } else { "SharedWRAM" }
+        } else {
+            "Other"
+        };
+        let mut words = [0u32; 8];
+        let base_dump = pc.wrapping_sub(8) & !3;
+        for (i, w) in words.iter_mut().enumerate() {
+            *w = self.bus.read32(is_arm9, base_dump.wrapping_add((i * 4) as u32));
+        }
+        let cpu = if is_arm9 { &self.arm9 } else { &self.arm7 };
+        let (ime, ie, if_) = if is_arm9 {
+            (self.bus.ime9, self.bus.ie9, self.bus.if9)
+        } else {
+            (self.bus.ime7, self.bus.ie7, self.bus.if7)
+        };
+        format!(
+            "Uncompiled {} {} PC 0x{:08X} [{}] (frame={}, vcount={}, ov9={:?}, cpsr=0x{:08X}, lr=0x{:08X}, sp=0x{:08X}, ime={}, ie=0x{:X}, if=0x{:X}, r0..r3={:08X?}, mem@0x{:08X}={:08X?}, recent={:08X?})",
+            if is_arm9 { "ARM9" } else { "ARM7" },
+            if cpu.is_thumb() { "Thumb" } else { "ARM" },
+            pc,
+            region,
+            self.frame_count,
+            self.bus.vcount,
+            self.bus.active_ov9,
+            cpu.cpsr,
+            cpu.r[14],
+            cpu.r[13],
+            ime,
+            ie,
+            if_,
+            &cpu.r[..4],
+            base_dump,
+            words,
+            cpu.recent_trace()
+        )
+    }
+
     fn run_slice(&mut self, is_arm9: bool, cycles: i32) -> Result<(), String> {
         let cpu = if is_arm9 { &mut self.arm9 } else { &mut self.arm7 };
         cpu.cycles = cycles;
@@ -448,43 +565,21 @@ impl Emulator {
             };
 
             let Some(func) = func_opt else {
-                if is_arm9 && crate::trace_enabled() {
-                    let mut words = [0u32; 8];
-                    for (i, w) in words.iter_mut().enumerate() {
-                        *w = self.bus.read32(true, pc.wrapping_add((i * 4) as u32));
-                    }
-                    let mut max_nz = 0usize;
-                    for (i, &b) in self.bus.itcm.iter().enumerate() {
-                        if b != 0 {
-                            max_nz = i;
-                        }
-                    }
-                    eprintln!(
-                        "[UNCOMPILED DUMP] pc=0x{:08X} words={:08X?} itcm_max_nz=0x{:X}",
-                        pc, words, max_nz
-                    );
+                let diag = self.format_uncompiled_diag(is_arm9, pc);
+                if crate::trace_enabled() {
+                    eprintln!("[UNCOMPILED] {}", diag);
                 }
-                let (ime, ie, if_) = if is_arm9 {
-                    (self.bus.ime9, self.bus.ie9, self.bus.if9)
-                } else {
-                    (self.bus.ime7, self.bus.ie7, self.bus.if7)
-                };
-                return Err(format!(
-                    "Uncompiled {} PC 0x{:08X} (frame={}, vcount={}, ov9={:?}, cpsr=0x{:08X}, lr=0x{:08X}, sp=0x{:08X}, ime={}, ie=0x{:X}, if=0x{:X}, r0..r3={:08X?}, recent={:08X?})",
-                    if is_arm9 { "ARM9" } else { "ARM7" },
-                    pc,
-                    self.frame_count,
-                    self.bus.vcount,
-                    self.bus.active_ov9,
-                    cpu.cpsr,
-                    cpu.r[14],
-                    cpu.r[13],
-                    ime,
-                    ie,
-                    if_,
-                    &cpu.r[..4],
-                    cpu.recent_trace()
-                ));
+                if let Some(log_path) = std::env::var_os("SJ_UNCOMPILED_LOG") {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&log_path)
+                    {
+                        let _ = writeln!(f, "{}", diag);
+                    }
+                }
+                return Err(diag);
             };
 
             let prev_cycles = cpu.cycles;

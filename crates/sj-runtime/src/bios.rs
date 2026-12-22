@@ -197,6 +197,18 @@ pub fn handle_swi(cpu: &mut Cpu, bus: &mut Bus, num: u8) {
             // RLUnCompVram(r0 = src, r1 = dst)
             rl_uncomp(cpu.is_arm9, bus, cpu.r[0], cpu.r[1], true);
         }
+        0x16 => {
+            // Diff8bitUnFilterWram(r0 = src, r1 = dst)
+            diff_unfilter8(cpu.is_arm9, bus, cpu.r[0], cpu.r[1], false);
+        }
+        0x17 => {
+            // Diff8bitUnFilterVram(r0 = src, r1 = dst)
+            diff_unfilter8(cpu.is_arm9, bus, cpu.r[0], cpu.r[1], true);
+        }
+        0x18 => {
+            // Diff16bitUnFilter(r0 = src, r1 = dst)
+            diff_unfilter16(cpu.is_arm9, bus, cpu.r[0], cpu.r[1]);
+        }
         0x1A => {
             // GetSineTable(r0 = idx) -> r0 (ARM7)
             let idx = (cpu.r[0] & 0x3F) as f64;
@@ -408,6 +420,60 @@ fn rl_uncomp(is_arm9: bool, bus: &mut Bus, mut src: u32, mut dst: u32, vram_16bi
     }
 }
 
+fn diff_unfilter8(is_arm9: bool, bus: &mut Bus, mut src: u32, mut dst: u32, vram_16bit: bool) {
+    let header = bus.read32(is_arm9, src);
+    src = src.wrapping_add(4);
+    let len = (header >> 8) as usize;
+    if len == 0 {
+        return;
+    }
+    let mut acc = 0u8;
+    if vram_16bit {
+        let mut i = 0usize;
+        while i < len {
+            let b0 = bus.read8(is_arm9, src);
+            src = src.wrapping_add(1);
+            acc = acc.wrapping_add(b0);
+            let lo = acc as u16;
+            i += 1;
+            let hi = if i < len {
+                let b1 = bus.read8(is_arm9, src);
+                src = src.wrapping_add(1);
+                acc = acc.wrapping_add(b1);
+                i += 1;
+                acc as u16
+            } else {
+                0
+            };
+            bus.write16(is_arm9, dst, lo | (hi << 8));
+            dst = dst.wrapping_add(2);
+        }
+    } else {
+        for _ in 0..len {
+            let delta = bus.read8(is_arm9, src);
+            src = src.wrapping_add(1);
+            acc = acc.wrapping_add(delta);
+            bus.write8(is_arm9, dst, acc);
+            dst = dst.wrapping_add(1);
+        }
+    }
+}
+
+fn diff_unfilter16(is_arm9: bool, bus: &mut Bus, mut src: u32, mut dst: u32) {
+    let header = bus.read32(is_arm9, src);
+    src = src.wrapping_add(4);
+    let len_bytes = (header >> 8) as usize;
+    let count = len_bytes / 2;
+    let mut acc = 0u16;
+    for _ in 0..count {
+        let delta = bus.read16(is_arm9, src);
+        src = src.wrapping_add(2);
+        acc = acc.wrapping_add(delta);
+        bus.write16(is_arm9, dst, acc);
+        dst = dst.wrapping_add(2);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,5 +517,44 @@ mod tests {
         assert_eq!(cpu.intr_wait_mask, Some(1));
         assert_eq!(bus.read32(true, flags_addr), 0);
         assert_eq!(bus.ime9, 1);
+    }
+
+    #[test]
+    fn test_diff_unfilter_8_and_16() {
+        let mut bus = dummy_bus();
+        let mut cpu = Cpu::new(true);
+        // 8-bit diff: header = (4 << 8) | 0x81, deltas [10, 5, 250 (-6), 1] -> [10, 15, 9, 10]
+        let src = 0x0200_1000;
+        let dst = 0x0200_2000;
+        bus.write32(true, src, (4u32 << 8) | 0x81);
+        for (i, &b) in [10u8, 5, 250, 1].iter().enumerate() {
+            bus.write8(true, src + 4 + i as u32, b);
+        }
+        cpu.r[0] = src;
+        cpu.r[1] = dst;
+        handle_swi(&mut cpu, &mut bus, 0x16);
+        assert_eq!(
+            [
+                bus.read8(true, dst),
+                bus.read8(true, dst + 1),
+                bus.read8(true, dst + 2),
+                bus.read8(true, dst + 3)
+            ],
+            [10, 15, 9, 10]
+        );
+
+        // 16-bit diff: header = (6 << 8) | 0x82, deltas [0x100, 0x20, 0xFFF0 (-16)] -> [0x100, 0x120, 0x110]
+        let src16 = 0x0200_1100;
+        let dst16 = 0x0200_2100;
+        bus.write32(true, src16, (6u32 << 8) | 0x82);
+        bus.write16(true, src16 + 4, 0x0100);
+        bus.write16(true, src16 + 6, 0x0020);
+        bus.write16(true, src16 + 8, 0xFFF0);
+        cpu.r[0] = src16;
+        cpu.r[1] = dst16;
+        handle_swi(&mut cpu, &mut bus, 0x18);
+        assert_eq!(bus.read16(true, dst16), 0x0100);
+        assert_eq!(bus.read16(true, dst16 + 2), 0x0120);
+        assert_eq!(bus.read16(true, dst16 + 4), 0x0110);
     }
 }

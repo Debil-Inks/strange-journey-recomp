@@ -273,8 +273,8 @@ pub fn decrypt_ds_protect_overlay(
     }
 
     let end_addr = base_addr.wrapping_add(data.len() as u32);
-    let mut stage1_blocks: Vec<(u32, u32)> = Vec::new();
-    let mut params: Option<(u32, u32, u32)> = None; // (ov_end_lit, bias, branch_add_lit)
+    // (start, size, ov_end_lit, bias, branch_add_lit)
+    let mut stage1_blocks: Vec<(u32, u32, u32, u32, u32)> = Vec::new();
 
     // Stage 1: match static_init constructor stubs that call the Stage-1 decryptor
     let mut p = static_init_start;
@@ -327,6 +327,18 @@ pub fn decrypt_ds_protect_overlay(
             continue;
         };
 
+        // Validate expected ARM32 opcodes (LDR pc-rel U=1, SUB imm, EOR imm)
+        if (ldr_r6 & 0xFFFF_F000) != 0xE59F_6000
+            || (sub_bias & 0xFFE0_0000) != 0xE240_0000
+            || (ldr_r9 & 0xFFFF_F000) != 0xE59F_9000
+            || (eor0 & 0xFFE0_0000) != 0xE220_0000
+            || (eor1 & 0xFFE0_0000) != 0xE220_0000
+            || (eor2 & 0xFFE0_0000) != 0xE220_0000
+            || (eor3 & 0xFFE0_0000) != 0xE220_0000
+        {
+            continue;
+        }
+
         let ov_end_addr = stage1_fn
             .wrapping_add(0x14)
             .wrapping_add(8)
@@ -346,7 +358,6 @@ pub fn decrypt_ds_protect_overlay(
             | ((ds_arm_imm(eor1) & 0xFF) << 8)
             | ((ds_arm_imm(eor2) & 0xFF) << 16)
             | ((ds_arm_imm(eor3) & 0xFF) << 24);
-        params = Some((ov_end_lit, bias, branch_add_lit));
 
         // Walk (w0, w1) descriptor table immediately following the stub
         let mut desc = fn_addr.wrapping_add(0x10);
@@ -391,17 +402,17 @@ pub fn decrypt_ds_protect_overlay(
                 }
                 a = a.wrapping_add(4);
             }
-            stage1_blocks.push((start, size));
+            stage1_blocks.push((start, size, ov_end_lit, bias, branch_add_lit));
             seeds.push(start);
         }
     }
 
     // Stage 2: decrypt RC4-protected payload functions referenced by Stage-1 wrappers
-    if let Some((ov_end_lit, bias, branch_add_lit)) = params {
-        let key_base = ov_end_lit.wrapping_add(bias);
+    if !stage1_blocks.is_empty() {
         let mut decrypted_dsts: BTreeSet<u32> = BTreeSet::new();
 
-        for (waddr, wsize) in stage1_blocks {
+        for (waddr, wsize, ov_end_lit, bias, branch_add_lit) in stage1_blocks {
+            let key_base = ov_end_lit.wrapping_add(bias);
             if wsize != 0x68 || waddr.wrapping_add(0x78) > end_addr {
                 continue;
             }

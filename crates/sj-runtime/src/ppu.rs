@@ -26,6 +26,13 @@ pub fn rgb555_to_u32(c: u16) -> u32 {
 }
 
 #[inline]
+pub fn apply_master_brightness(color: u32, master_bright: u16) -> u32 {
+    let mb_mode = ((master_bright >> 14) & 3) as u32;
+    let mb_factor = (master_bright & 0x1F) as u32;
+    apply_brightness(color, mb_mode, mb_factor)
+}
+
+#[inline]
 fn apply_brightness(color: u32, mode: u32, factor: u32) -> u32 {
     if factor == 0 || mode == 0 || mode == 3 {
         return color;
@@ -80,31 +87,31 @@ fn layer_sort_key(layer: u8) -> u8 {
 }
 
 #[derive(Clone)]
-struct PpuEngine {
-    dispcnt: u32,
-    bgcnt: [u16; 4],
-    bghofs: [u16; 4],
-    bgvofs: [u16; 4],
+pub(crate) struct PpuEngine {
+    pub(crate) dispcnt: u32,
+    pub(crate) bgcnt: [u16; 4],
+    pub(crate) bghofs: [u16; 4],
+    pub(crate) bgvofs: [u16; 4],
     // Affine parameters for BG2 (idx 0) and BG3 (idx 1)
-    bgpa: [i16; 2],
-    bgpb: [i16; 2],
-    bgpc: [i16; 2],
-    bgpd: [i16; 2],
-    bgx: [i32; 2],
-    bgy: [i32; 2],
-    bgx_ref: [i32; 2],
-    bgy_ref: [i32; 2],
-    win0h: u16,
-    win1h: u16,
-    win0v: u16,
-    win1v: u16,
-    winin: u16,
-    winout: u16,
-    mosaic: u16,
-    bldcnt: u16,
-    bldalpha: u16,
-    bldy: u16,
-    master_bright: u16,
+    pub(crate) bgpa: [i16; 2],
+    pub(crate) bgpb: [i16; 2],
+    pub(crate) bgpc: [i16; 2],
+    pub(crate) bgpd: [i16; 2],
+    pub(crate) bgx: [i32; 2],
+    pub(crate) bgy: [i32; 2],
+    pub(crate) bgx_ref: [i32; 2],
+    pub(crate) bgy_ref: [i32; 2],
+    pub(crate) win0h: u16,
+    pub(crate) win1h: u16,
+    pub(crate) win0v: u16,
+    pub(crate) win1v: u16,
+    pub(crate) winin: u16,
+    pub(crate) winout: u16,
+    pub(crate) mosaic: u16,
+    pub(crate) bldcnt: u16,
+    pub(crate) bldalpha: u16,
+    pub(crate) bldy: u16,
+    pub(crate) master_bright: u16,
 }
 
 impl Default for PpuEngine {
@@ -260,7 +267,7 @@ impl PpuEngine {
 }
 
 pub struct Ppu {
-    engines: [PpuEngine; 2],
+    pub(crate) engines: [PpuEngine; 2],
     pub powcnt1: u16,
     pub dispcapcnt: u32,
     pub fb_a: Box<[u32; 256 * 192]>,
@@ -268,6 +275,17 @@ pub struct Ppu {
     pub fb_b: Box<[u32; 256 * 192]>,
     pub presented_top: Box<[u32; 256 * 192]>,
     pub presented_bottom: Box<[u32; 256 * 192]>,
+    // Main Memory Display (Mode 3) FIFO (256 16-bit pixels = 128 u32 words per line)
+    mmem_fifo: [u32; 128],
+    mmem_fifo_len: usize,
+    // Engine A HD 3D compositing metadata (0 = 2D wins, 1 = 3D allowed, 2 = 3D allowed w/ alpha blend)
+    bg0_3d_meta: Box<[u8; 256 * 192]>,
+    under_3d: Box<[u32; 256 * 192]>,
+    mb_a_lines: [u16; 192],
+    pub presented_bg0_3d_meta: Box<[u8; 256 * 192]>,
+    pub presented_under_3d: Box<[u32; 256 * 192]>,
+    pub presented_mb_a_lines: [u16; 192],
+    pub presented_top_is_a: bool,
 }
 
 impl Default for Ppu {
@@ -287,7 +305,32 @@ impl Ppu {
             fb_b: Box::new([0u32; 256 * 192]),
             presented_top: Box::new([0u32; 256 * 192]),
             presented_bottom: Box::new([0u32; 256 * 192]),
+            mmem_fifo: [0u32; 128],
+            mmem_fifo_len: 0,
+            bg0_3d_meta: Box::new([0u8; 256 * 192]),
+            under_3d: Box::new([0u32; 256 * 192]),
+            mb_a_lines: [0u16; 192],
+            presented_bg0_3d_meta: Box::new([0u8; 256 * 192]),
+            presented_under_3d: Box::new([0u32; 256 * 192]),
+            presented_mb_a_lines: [0u16; 192],
+            presented_top_is_a: true,
         }
+    }
+
+    pub fn push_mmem_fifo(&mut self, val: u32) {
+        if self.mmem_fifo_len < self.mmem_fifo.len() {
+            self.mmem_fifo[self.mmem_fifo_len] = val;
+            self.mmem_fifo_len += 1;
+        }
+    }
+
+    pub fn clear_mmem_fifo(&mut self) {
+        self.mmem_fifo_len = 0;
+    }
+
+    #[inline]
+    pub fn engine_a_disp_mode(&self) -> u32 {
+        (self.engines[0].dispcnt >> 16) & 3
     }
 
     pub fn read_io(&self, engine: usize, off: u32) -> u32 {
@@ -308,13 +351,17 @@ impl Ppu {
     /// Snapshot the completed frame buffers according to current `POWCNT1` bit 15
     /// BEFORE the VBlank handler modifies registers for the next frame.
     pub fn latch_frame(&mut self) {
-        if (self.powcnt1 & 0x8000) != 0 {
+        self.presented_top_is_a = (self.powcnt1 & 0x8000) != 0;
+        if self.presented_top_is_a {
             self.presented_top.copy_from_slice(&self.fb_a[..]);
             self.presented_bottom.copy_from_slice(&self.fb_b[..]);
         } else {
             self.presented_top.copy_from_slice(&self.fb_b[..]);
             self.presented_bottom.copy_from_slice(&self.fb_a[..]);
         }
+        self.presented_bg0_3d_meta.copy_from_slice(&self.bg0_3d_meta[..]);
+        self.presented_under_3d.copy_from_slice(&self.under_3d[..]);
+        self.presented_mb_a_lines = self.mb_a_lines;
     }
 
     pub fn framebuffer_top(&self) -> &[u32; 256 * 192] {
@@ -354,15 +401,20 @@ impl Ppu {
                 &palette[0x000..0x400],
                 &oam[0x000..0x400],
                 Some(gx_line),
+                None,
                 &mut dummy_post,
                 Some(&mut cap_line),
+                None,
             );
             self.engines[0].dispcnt = saved;
             self.fb_a_capture[line_off..line_off + 256].copy_from_slice(&cap_line);
         }
         let mut line_a = [0u32; 256];
         let mut cap_pre = [0u32; 256];
+        let mut hd_meta = [0u8; 256];
+        let mut hd_under = [0u32; 256];
         let capture_this = capture_active && disp_mode_a != 2;
+        self.mb_a_lines[y as usize] = self.engines[0].master_bright;
         Self::render_engine_line(
             0,
             &mut self.engines[0],
@@ -371,13 +423,17 @@ impl Ppu {
             &palette[0x000..0x400],
             &oam[0x000..0x400],
             Some(gx_line),
+            Some(&self.mmem_fifo[..self.mmem_fifo_len]),
             &mut line_a,
             if capture_this { Some(&mut cap_pre) } else { None },
+            Some((&mut hd_meta, &mut hd_under)),
         );
         if capture_this {
             self.fb_a_capture[line_off..line_off + 256].copy_from_slice(&cap_pre);
         }
         self.fb_a[line_off..line_off + 256].copy_from_slice(&line_a);
+        self.bg0_3d_meta[line_off..line_off + 256].copy_from_slice(&hd_meta);
+        self.under_3d[line_off..line_off + 256].copy_from_slice(&hd_under);
 
         // Render Engine B
         let mut line_b = [0u32; 256];
@@ -389,7 +445,9 @@ impl Ppu {
             &palette[0x400..0x800],
             &oam[0x400..0x800],
             None,
+            None,
             &mut line_b,
+            None,
             None,
         );
         self.fb_b[line_off..line_off + 256].copy_from_slice(&line_b);
@@ -404,8 +462,10 @@ impl Ppu {
         pal: &[u8],
         oam: &[u8],
         gx_line: Option<&[u32; 256]>,
+        mmem_fifo: Option<&[u32]>,
         out: &mut [u32; 256],
         mut out_pre_bright: Option<&mut [u32; 256]>,
+        mut hd_out: Option<(&mut [u8; 256], &mut [u32; 256])>,
     ) {
         if y == 0 {
             eng.bgx_ref = eng.bgx;
@@ -432,6 +492,21 @@ impl Ppu {
             let base = (y as u32) * 256 * 2;
             for x in 0..256usize {
                 let raw = vram.read_lcdc_u16(bank, base + (x as u32) * 2);
+                let c = rgb555_to_u32(raw);
+                if let Some(ref mut pre) = out_pre_bright {
+                    pre[x] = c;
+                }
+                out[x] = apply_brightness(c, mb_mode, mb_factor);
+            }
+            return;
+        }
+
+        // Display mode 3 (Engine A only): Main Memory Display FIFO
+        if disp_mode == 3 && engine_id == 0 {
+            let fifo = mmem_fifo.unwrap_or(&[]);
+            for x in 0..256usize {
+                let word = fifo.get(x >> 1).copied().unwrap_or(0);
+                let raw = if (x & 1) == 0 { word as u16 } else { (word >> 16) as u16 };
                 let c = rgb555_to_u32(raw);
                 if let Some(ref mut pre) = out_pre_bright {
                     pre[x] = c;
@@ -564,6 +639,10 @@ impl Ppu {
         let evb = ((eng.bldalpha >> 8) & 0x1F) as u32;
         let evy = (eng.bldy & 0x1F) as u32;
 
+        let bg0_enabled_3d = bg0_3d && (eng.dispcnt & (1 << 8)) != 0;
+        let bg0_prio = (eng.bgcnt[0] & 3) as u8;
+        let bg0_key = layer_sort_key(0);
+
         for x in 0..256 {
             let t = top[x];
             let b = bot[x];
@@ -591,6 +670,19 @@ impl Ppu {
                     2 => color = apply_brightness(t.color, 1, evy),
                     3 => color = apply_brightness(t.color, 2, evy),
                     _ => {}
+                }
+            }
+
+            if let Some((ref mut meta, ref mut under)) = hd_out {
+                if bg0_enabled_3d {
+                    if t.layer == 0 {
+                        meta[x] = if target2 { 2 } else { 1 };
+                        under[x] = b.color;
+                    } else if bg0_prio < t.prio || (bg0_prio == t.prio && bg0_key < layer_sort_key(t.layer)) {
+                        let t_is_target2 = (eng.bldcnt & (1 << (8 + t.layer))) != 0;
+                        meta[x] = if t_is_target2 { 2 } else { 1 };
+                        under[x] = color;
+                    }
                 }
             }
 

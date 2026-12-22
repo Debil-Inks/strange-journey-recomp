@@ -6,6 +6,22 @@ mod generated;
 use std::path::PathBuf;
 use sj_runtime::frontend::{run, RunConfig};
 
+fn print_usage() {
+    println!("strange-journey - Native PC Static Recompilation of Shin Megami Tensei: Strange Journey (USA)");
+    println!(
+        "Usage: strange-journey [--rom <path.nds>] [--headless] [--frames N] [--screenshot-dir <dir>] [--input-script <spec>] [--scale 1..5] [--3d-scale 1..4]"
+    );
+}
+
+fn require_arg(args: &[String], idx: usize, flag: &str) -> String {
+    if idx + 1 >= args.len() {
+        eprintln!("Error: missing value for '{}'.", flag);
+        print_usage();
+        std::process::exit(2);
+    }
+    args[idx + 1].clone()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut rom_path: Option<PathBuf> = None;
@@ -13,45 +29,75 @@ fn main() {
     let mut frames: u64 = 600;
     let mut screenshot_dir: Option<PathBuf> = None;
     let mut input_script: Option<String> = None;
-    let mut scale: u32 = 2;
+    let mut scale: Option<u32> = None;
+    let mut res_3d: Option<u8> = None;
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
-            "--rom" if i + 1 < args.len() => {
-                rom_path = Some(PathBuf::from(&args[i + 1]));
+            "--rom" => {
+                rom_path = Some(PathBuf::from(require_arg(&args, i, "--rom")));
                 i += 2;
             }
             "--headless" => {
                 headless = true;
                 i += 1;
             }
-            "--frames" if i + 1 < args.len() => {
-                frames = args[i + 1].parse().unwrap_or(600);
+            "--frames" => {
+                let raw = require_arg(&args, i, "--frames");
+                frames = match raw.parse::<u64>() {
+                    Ok(n) if n > 0 => n,
+                    _ => {
+                        eprintln!("Error: invalid value '{}' for --frames (expected positive integer).", raw);
+                        std::process::exit(2);
+                    }
+                };
                 i += 2;
             }
-            "--screenshot-dir" if i + 1 < args.len() => {
-                screenshot_dir = Some(PathBuf::from(&args[i + 1]));
+            "--screenshot-dir" => {
+                screenshot_dir = Some(PathBuf::from(require_arg(&args, i, "--screenshot-dir")));
                 i += 2;
             }
-            "--input-script" if i + 1 < args.len() => {
-                input_script = Some(args[i + 1].clone());
+            "--input-script" => {
+                input_script = Some(require_arg(&args, i, "--input-script"));
                 i += 2;
             }
-            "--scale" if i + 1 < args.len() => {
-                scale = args[i + 1].parse().unwrap_or(2);
+            "--scale" => {
+                let raw = require_arg(&args, i, "--scale");
+                let parsed = match raw.parse::<u32>() {
+                    Ok(n) if (1..=5).contains(&n) => n,
+                    _ => {
+                        eprintln!("Error: invalid value '{}' for --scale (expected integer 1..=5).", raw);
+                        std::process::exit(2);
+                    }
+                };
+                scale = Some(parsed);
+                i += 2;
+            }
+            "--3d-scale" => {
+                let raw = require_arg(&args, i, "--3d-scale");
+                let parsed = match raw.parse::<u8>() {
+                    Ok(n) if (1..=4).contains(&n) => n,
+                    _ => {
+                        eprintln!("Error: invalid value '{}' for --3d-scale (expected integer 1..=4).", raw);
+                        std::process::exit(2);
+                    }
+                };
+                res_3d = Some(parsed);
                 i += 2;
             }
             "--help" | "-h" => {
-                println!("strange-journey - Native PC Static Recompilation of Shin Megami Tensei: Strange Journey (USA)");
-                println!("Usage: strange-journey [--rom <path.nds>] [--headless] [--frames N] [--screenshot-dir <dir>] [--input-script <spec>] [--scale N]");
+                print_usage();
                 return;
             }
-            other => {
-                if rom_path.is_none() && other.ends_with(".nds") {
-                    rom_path = Some(PathBuf::from(other));
-                }
+            other if !other.starts_with('-') && rom_path.is_none() && other.ends_with(".nds") => {
+                rom_path = Some(PathBuf::from(other));
                 i += 1;
+            }
+            other => {
+                eprintln!("Error: unrecognized argument '{}'.", other);
+                print_usage();
+                std::process::exit(2);
             }
         }
     }
@@ -75,6 +121,7 @@ fn main() {
         screenshot_dir,
         input_script,
         scale,
+        res_3d,
     };
 
     if let Err(e) = run(config, generated::dispatch_arm9, generated::dispatch_arm7) {

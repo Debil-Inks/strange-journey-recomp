@@ -45,16 +45,16 @@ fn sign_extend(v: u32, bits: u32) -> i32 {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Vertex {
-    x: f32,
-    y: f32,
-    z: f32,
-    w: f32,
-    r: f32,
-    g: f32,
-    b: f32,
-    u: f32,
-    v: f32,
+pub(crate) struct Vertex {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) z: f32,
+    pub(crate) w: f32,
+    pub(crate) r: f32,
+    pub(crate) g: f32,
+    pub(crate) b: f32,
+    pub(crate) u: f32,
+    pub(crate) v: f32,
 }
 
 #[inline]
@@ -129,87 +129,98 @@ fn clip_poly_near(verts: &[Vertex]) -> ([Vertex; 8], usize) {
 }
 
 #[derive(Clone)]
-struct Polygon {
-    verts: [Vertex; 4],
-    count: usize,
-    attr: u32,
-    tex_param: u32,
-    pltt_base: u32,
-    viewport: [i32; 4], // x1, y1, x2, y2
+pub(crate) struct Polygon {
+    pub(crate) verts: [Vertex; 4],
+    pub(crate) count: usize,
+    pub(crate) attr: u32,
+    pub(crate) tex_param: u32,
+    pub(crate) pltt_base: u32,
+    pub(crate) viewport: [i32; 4], // x1, y1, x2, y2
 }
 
 pub struct Gx {
-    /// Rendered 256x192 3D framebuffer: 0xAA_RR_GG_BB where AA is 0..31 alpha (0 = transparent).
+    /// Downsampled 256x192 3D framebuffer: 0xAA_RR_GG_BB where AA is 0..31 alpha (0 = transparent).
     pub fb: Box<[u32; 256 * 192]>,
-    depth_buf: Box<[f32; 256 * 192]>,
+    /// Internal-resolution 3D render target (`256*res_scale` x `192*res_scale`).
+    pub res_scale: usize,
+    fb_hd: Vec<u32>,
+    fb_hd_presented: Vec<u32>,
+    presented_scale: usize,
+    depth_buf: Vec<f32>,
+    poly_id_buf: Vec<u8>,
+    fog_buf: Vec<u8>,
+    stencil_buf: Vec<u8>,
 
     // Registers
-    disp3dcnt: u16,
-    gxstat: u32,
-    clear_color: u32,
-    clear_depth: u16,
-    fog_color: u32,
-    fog_offset: u16,
-    fog_table: [u8; 32],
-    toon_table: [u16; 32],
-    edge_color: [u16; 8],
-    alpha_test_ref: u8,
+    pub(crate) disp3dcnt: u16,
+    pub(crate) gxstat: u32,
+    pub(crate) clear_color: u32,
+    pub(crate) clear_depth: u16,
+    pub(crate) fog_color: u32,
+    pub(crate) fog_offset: u16,
+    pub(crate) fog_table: [u8; 32],
+    pub(crate) toon_table: [u16; 32],
+    pub(crate) edge_color: [u16; 8],
+    pub(crate) alpha_test_ref: u8,
+    pub(crate) shininess_table: [u8; 128],
+    pub(crate) shininess_enable: bool,
 
     // Matrix state
-    mtx_mode: u32,
-    proj_mtx: Mat4,
-    proj_stack: [Mat4; 1],
-    proj_sp: usize,
-    pos_mtx: Mat4,
-    pos_stack: [Mat4; 32],
-    dir_mtx: Mat4,
-    dir_stack: [Mat4; 32],
-    pos_sp: usize,
-    tex_mtx: Mat4,
-    tex_stack: [Mat4; 1],
-    clip_mtx: Mat4,
-    clip_dirty: bool,
+    pub(crate) mtx_mode: u32,
+    pub(crate) proj_mtx: Mat4,
+    pub(crate) proj_stack: [Mat4; 1],
+    pub(crate) proj_sp: usize,
+    pub(crate) pos_mtx: Mat4,
+    pub(crate) pos_stack: [Mat4; 32],
+    pub(crate) dir_mtx: Mat4,
+    pub(crate) dir_stack: [Mat4; 32],
+    pub(crate) pos_sp: usize,
+    pub(crate) tex_mtx: Mat4,
+    pub(crate) tex_stack: [Mat4; 1],
+    pub(crate) clip_mtx: Mat4,
+    pub(crate) clip_dirty: bool,
 
     // FIFO / Command unpacking
-    packed_cmds: u32,
-    cur_cmd: u8,
-    params_needed: usize,
-    params: [u32; 32],
-    param_count: usize,
+    pub(crate) packed_cmds: u32,
+    pub(crate) cur_cmd: u8,
+    pub(crate) params_needed: usize,
+    pub(crate) params: [u32; 32],
+    pub(crate) param_count: usize,
 
     // Vertex / Material / Light state
-    cur_color: [f32; 3],
-    cur_texcoord: [f32; 2],
-    cur_texcoord_raw: [i16; 2],
-    cur_vtx: [i16; 3],
-    poly_attr_latched: u32,
-    poly_attr_next: u32,
-    tex_param: u32,
-    pltt_base: u32,
-    viewport: [i32; 4],
+    pub(crate) cur_color: [f32; 3],
+    pub(crate) cur_texcoord: [f32; 2],
+    pub(crate) cur_texcoord_raw: [i16; 2],
+    pub(crate) cur_vtx: [i16; 3],
+    pub(crate) poly_attr_latched: u32,
+    pub(crate) poly_attr_next: u32,
+    pub(crate) tex_param: u32,
+    pub(crate) pltt_base: u32,
+    pub(crate) viewport: [i32; 4],
 
     // Lighting
-    mat_diffuse: [f32; 3],
-    mat_ambient: [f32; 3],
-    mat_specular: [f32; 3],
-    mat_emission: [f32; 3],
-    light_dir: [[f32; 3]; 4],
-    light_color: [[f32; 3]; 4],
+    pub(crate) mat_diffuse: [f32; 3],
+    pub(crate) mat_ambient: [f32; 3],
+    pub(crate) mat_specular: [f32; 3],
+    pub(crate) mat_emission: [f32; 3],
+    pub(crate) light_dir: [[f32; 3]; 4],
+    pub(crate) light_color: [[f32; 3]; 4],
 
     // Primitive assembly
-    in_primitive: bool,
-    prim_type: u32,
-    prim_verts: Vec<Vertex>,
+    pub(crate) in_primitive: bool,
+    pub(crate) prim_type: u32,
+    pub(crate) prim_verts: Vec<Vertex>,
 
     // Pending polygon list & swap state
-    poly_list: Vec<Polygon>,
-    pending_poly_list: Vec<Polygon>,
-    swap_pending: bool,
-    swap_w_buffer: bool,
+    pub(crate) poly_list: Vec<Polygon>,
+    pub(crate) pending_poly_list: Vec<Polygon>,
+    pub(crate) swap_pending: bool,
+    pub(crate) swap_manual_sort: bool,
+    pub(crate) swap_w_buffer: bool,
 
     // Test results
-    pos_result: [i32; 4],
-    vec_result: [i16; 3],
+    pub(crate) pos_result: [i32; 4],
+    pub(crate) vec_result: [i16; 3],
 }
 
 impl Default for Gx {
@@ -222,7 +233,14 @@ impl Gx {
     pub fn new() -> Self {
         Self {
             fb: Box::new([0u32; 256 * 192]),
-            depth_buf: Box::new([1.0f32; 256 * 192]),
+            res_scale: 1,
+            fb_hd: vec![0u32; 256 * 192],
+            fb_hd_presented: vec![0u32; 256 * 192],
+            presented_scale: 1,
+            depth_buf: vec![1.0f32; 256 * 192],
+            poly_id_buf: vec![0u8; 256 * 192],
+            fog_buf: vec![0u8; 256 * 192],
+            stencil_buf: vec![0u8; 256 * 192],
             disp3dcnt: 0,
             gxstat: 0x0400_0000, // FIFO empty
             clear_color: 0,
@@ -233,6 +251,8 @@ impl Gx {
             toon_table: [0; 32],
             edge_color: [0; 8],
             alpha_test_ref: 0,
+            shininess_table: [0; 128],
+            shininess_enable: false,
             mtx_mode: 0,
             proj_mtx: IDENTITY_MAT4,
             proj_stack: [IDENTITY_MAT4; 1],
@@ -272,6 +292,7 @@ impl Gx {
             poly_list: Vec::with_capacity(2048),
             pending_poly_list: Vec::with_capacity(2048),
             swap_pending: false,
+            swap_manual_sort: false,
             swap_w_buffer: false,
             pos_result: [0; 4],
             vec_result: [0; 3],
@@ -289,6 +310,36 @@ impl Gx {
 
     pub fn swap_buffers_pending(&self) -> bool {
         self.swap_pending
+    }
+
+    pub fn set_res_scale(&mut self, scale: usize) {
+        let s = scale.clamp(1, 4);
+        if self.res_scale == s {
+            return;
+        }
+        self.res_scale = s;
+        let len = (256 * s) * (192 * s);
+        self.fb_hd.resize(len, 0);
+        self.depth_buf.resize(len, 1.0);
+        self.poly_id_buf.resize(len, 0);
+        self.fog_buf.resize(len, 0);
+        self.stencil_buf.resize(len, 0);
+    }
+
+    pub fn latch_frame(&mut self) {
+        if self.res_scale > 1 && self.fb_hd.len() == (256 * self.res_scale) * (192 * self.res_scale) {
+            if self.fb_hd_presented.len() != self.fb_hd.len() {
+                self.fb_hd_presented.resize(self.fb_hd.len(), 0);
+            }
+            self.fb_hd_presented.copy_from_slice(&self.fb_hd);
+            self.presented_scale = self.res_scale;
+        } else {
+            self.presented_scale = 1;
+        }
+    }
+
+    pub fn framebuffer_hd(&self) -> (&[u32], usize) {
+        (&self.fb_hd_presented, self.presented_scale)
     }
 
     pub fn scanline(&self, y: u16) -> &[u32; 256] {
@@ -758,9 +809,19 @@ impl Gx {
                     let ld = self.light_dir[i];
                     let lc = self.light_color[i];
                     let diff = (-(tnx * ld[0] + tny * ld[1] + tnz * ld[2])).max(0.0);
-                    r += lc[0] * (self.mat_diffuse[0] * diff + self.mat_ambient[0]);
-                    g += lc[1] * (self.mat_diffuse[1] * diff + self.mat_ambient[1]);
-                    b += lc[2] * (self.mat_diffuse[2] * diff + self.mat_ambient[2]);
+                    // Half-vector with viewer along (0, 0, -1)
+                    let hx = ld[0] * 0.5;
+                    let hy = ld[1] * 0.5;
+                    let hz = (ld[2] - 1.0) * 0.5;
+                    let hdot = (-(tnx * hx + tny * hy + tnz * hz)).clamp(0.0, 1.0);
+                    let mut spec = hdot * hdot;
+                    if self.shininess_enable {
+                        let sidx = ((spec * 127.0).round() as usize).min(127);
+                        spec = self.shininess_table[sidx] as f32 / 255.0;
+                    }
+                    r += lc[0] * (self.mat_diffuse[0] * diff + self.mat_specular[0] * spec + self.mat_ambient[0]);
+                    g += lc[1] * (self.mat_diffuse[1] * diff + self.mat_specular[1] * spec + self.mat_ambient[1]);
+                    b += lc[2] * (self.mat_diffuse[2] * diff + self.mat_specular[2] * spec + self.mat_ambient[2]);
                 }
                 self.cur_color = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
             }
@@ -853,6 +914,7 @@ impl Gx {
                 // SPE_EMI
                 let s = p[0] as u16;
                 let e = (p[0] >> 16) as u16;
+                self.shininess_enable = (p[0] & (1 << 15)) != 0;
                 self.mat_specular = [
                     (s & 0x1F) as f32 / 31.0,
                     ((s >> 5) & 0x1F) as f32 / 31.0,
@@ -887,6 +949,14 @@ impl Gx {
                     ((c >> 10) & 0x1F) as f32 / 31.0,
                 ];
             }
+            0x34 => {
+                // SHININESS (32 words = 128 bytes)
+                for (wi, &w) in p.iter().take(32).enumerate() {
+                    let b = w.to_le_bytes();
+                    let base = wi * 4;
+                    self.shininess_table[base..base + 4].copy_from_slice(&b);
+                }
+            }
             0x40 => {
                 // BEGIN_VTXS
                 self.in_primitive = true;
@@ -903,6 +973,7 @@ impl Gx {
                 // SWAP_BUFFERS: snapshot current polygon list so next frame's geometry cannot collide
                 self.pending_poly_list = std::mem::take(&mut self.poly_list);
                 self.swap_pending = true;
+                self.swap_manual_sort = (p[0] & 1) != 0;
                 self.swap_w_buffer = (p[0] & 2) != 0;
             }
             0x60 => {
@@ -914,8 +985,42 @@ impl Gx {
                 self.viewport = [x1, y1, x2, y2];
             }
             0x70 => {
-                // BOX_TEST: report visible (bit 1 = 1)
-                self.gxstat |= 2;
+                // BOX_TEST: transform all 8 AABB corners by clip_mtx and test against the 6 frustum planes.
+                self.ensure_clip_mtx();
+                let x = (p[0] as i16) as f32 / 4096.0;
+                let y = ((p[0] >> 16) as i16) as f32 / 4096.0;
+                let z = (p[1] as i16) as f32 / 4096.0;
+                let dx = ((p[1] >> 16) as i16) as f32 / 4096.0;
+                let dy = (p[2] as i16) as f32 / 4096.0;
+                let dz = ((p[2] >> 16) as i16) as f32 / 4096.0;
+                let m = &self.clip_mtx;
+                let xs = [x, x + dx];
+                let ys = [y, y + dy];
+                let zs = [z, z + dz];
+                let mut all_out = 0x3Fu8;
+                for &vx in &xs {
+                    for &vy in &ys {
+                        for &vz in &zs {
+                            let cx = (vx * m[0] as f32 + vy * m[4] as f32 + vz * m[8] as f32 + m[12] as f32) / 4096.0;
+                            let cy = (vx * m[1] as f32 + vy * m[5] as f32 + vz * m[9] as f32 + m[13] as f32) / 4096.0;
+                            let cz = (vx * m[2] as f32 + vy * m[6] as f32 + vz * m[10] as f32 + m[14] as f32) / 4096.0;
+                            let cw = (vx * m[3] as f32 + vy * m[7] as f32 + vz * m[11] as f32 + m[15] as f32) / 4096.0;
+                            let mut out = 0u8;
+                            if cx + cw < 0.0 { out |= 1 << 0; }
+                            if cw - cx < 0.0 { out |= 1 << 1; }
+                            if cy + cw < 0.0 { out |= 1 << 2; }
+                            if cw - cy < 0.0 { out |= 1 << 3; }
+                            if cz + cw < 0.0 { out |= 1 << 4; }
+                            if cw - cz < 0.0 { out |= 1 << 5; }
+                            all_out &= out;
+                        }
+                    }
+                }
+                if all_out == 0 {
+                    self.gxstat |= 2;
+                } else {
+                    self.gxstat &= !2;
+                }
             }
             0x71 => {
                 // POS_TEST
@@ -1064,43 +1169,155 @@ impl Gx {
         }
         self.swap_pending = false;
 
-        // Clear framebuffer & depth buffer
+        let s = self.res_scale.clamp(1, 4);
+        let fb_w = 256 * s;
+        let fb_h = 192 * s;
+        let total = fb_w * fb_h;
+        if self.fb_hd.len() != total {
+            self.fb_hd.resize(total, 0);
+            self.depth_buf.resize(total, 1.0);
+            self.poly_id_buf.resize(total, 0);
+            self.fog_buf.resize(total, 0);
+            self.stencil_buf.resize(total, 0);
+        }
+
+        // Clear framebuffer, depth buffer, polygon ID buffer, fog flags, and shadow stencil
         let cc = self.clear_color;
         let cr = ((cc & 0x1F) << 3) | ((cc & 0x1F) >> 2);
         let cg = (((cc >> 5) & 0x1F) << 3) | (((cc >> 5) & 0x1F) >> 2);
         let cb = (((cc >> 10) & 0x1F) << 3) | (((cc >> 10) & 0x1F) >> 2);
         let ca = (cc >> 16) & 0x1F;
         let clear_px = (ca << 24) | (cr << 16) | (cg << 8) | cb;
-        self.fb.fill(clear_px);
-
+        let clear_poly_id = ((cc >> 24) & 0x3F) as u8;
+        let clear_fog = if (cc & (1 << 15)) != 0 { 1u8 } else { 0u8 };
         let clear_d = (self.clear_depth as f32 / 32767.0).clamp(0.0, 1.0);
+
+        self.fb_hd.fill(clear_px);
         self.depth_buf.fill(clear_d);
+        self.poly_id_buf.fill(clear_poly_id);
+        self.fog_buf.fill(clear_fog);
+        self.stencil_buf.fill(0);
+
         let tex_en = (self.disp3dcnt & 1) != 0;
         let alpha_blend_en = (self.disp3dcnt & (1 << 3)) != 0;
         let fog_en = (self.disp3dcnt & (1 << 7)) != 0;
 
+        // 2-pass rendering: Pass 1 = opaque polygons, Pass 2 = translucent polygons
         let polys = std::mem::take(&mut self.pending_poly_list);
-        for poly in &polys {
-            self.rasterize_poly(poly, vram, tex_en, alpha_blend_en);
+        let mut opaque_indices: Vec<usize> = Vec::with_capacity(polys.len());
+        let mut trans_indices: Vec<(usize, f32)> = Vec::new();
+        for (i, poly) in polys.iter().enumerate() {
+            let poly_alpha = ((poly.attr >> 16) & 0x1F) as u8;
+            let tex_fmt = (poly.tex_param >> 26) & 7;
+            let is_translucent = poly_alpha < 31 || (tex_en && (tex_fmt == 1 || tex_fmt == 6));
+            if is_translucent {
+                let mut sum_z = 0.0f32;
+                let cnt = poly.count.max(1);
+                for v in &poly.verts[..cnt] {
+                    let inv_w = if v.w.abs() > 1e-4 { 1.0 / v.w } else { 1.0 };
+                    sum_z += (v.z * inv_w + 1.0) * 0.5;
+                }
+                trans_indices.push((i, sum_z / cnt as f32));
+            } else {
+                opaque_indices.push(i);
+            }
+        }
+        if !self.swap_manual_sort && trans_indices.len() > 1 {
+            // Back-to-front depth sorting for translucent polygons (stable for equal depths)
+            trans_indices.sort_by(|a, b| b.1.total_cmp(&a.1));
+        }
+
+        for idx in opaque_indices {
+            self.rasterize_poly(&polys[idx], vram, tex_en, alpha_blend_en);
+        }
+        for (idx, _) in trans_indices {
+            self.rasterize_poly(&polys[idx], vram, tex_en, alpha_blend_en);
         }
 
         if fog_en {
             let fr = (((self.fog_color & 0x1F) << 3) | ((self.fog_color & 0x1F) >> 2)) as f32;
             let fg = ((((self.fog_color >> 5) & 0x1F) << 3) | (((self.fog_color >> 5) & 0x1F) >> 2)) as f32;
             let fb_c = ((((self.fog_color >> 10) & 0x1F) << 3) | (((self.fog_color >> 10) & 0x1F) >> 2)) as f32;
-            let fog_off = self.fog_offset as f32 / 32767.0;
-            for i in 0..(256 * 192) {
-                let d = self.depth_buf[i];
-                if d > fog_off && (self.fb[i] >> 24) > 0 {
-                    let t = ((d - fog_off) / (1.0 - fog_off).max(0.001)).clamp(0.0, 1.0);
-                    let idx = ((t * 31.0) as usize).min(31);
-                    let dens = self.fog_table[idx] as f32 / 127.0;
-                    let px = self.fb[i];
-                    let a = px & 0xFF00_0000;
+            let fa = ((self.fog_color >> 16) & 0x1F) as f32;
+            let fog_alpha_only = (self.disp3dcnt & (1 << 6)) != 0;
+            let fog_shift = ((self.disp3dcnt >> 8) & 0xF).min(10);
+            let fog_step = (1024.0f32 / (1u32 << fog_shift) as f32).max(1.0);
+            let fog_off_15 = self.fog_offset as f32;
+
+            for i in 0..total {
+                if self.fog_buf[i] == 0 {
+                    continue;
+                }
+                let px = self.fb_hd[i];
+                let pa = (px >> 24) & 0x1F;
+                if pa == 0 {
+                    continue;
+                }
+                let d15 = self.depth_buf[i] * 32767.0;
+                let dens = if d15 <= fog_off_15 {
+                    self.fog_table[0] as f32 / 127.0
+                } else {
+                    let pos = (d15 - fog_off_15) / fog_step;
+                    if pos >= 31.0 {
+                        self.fog_table[31] as f32 / 127.0
+                    } else {
+                        let i0 = pos.floor() as usize;
+                        let frac = pos - i0 as f32;
+                        let d0 = self.fog_table[i0] as f32;
+                        let d1 = self.fog_table[(i0 + 1).min(31)] as f32;
+                        (d0 + (d1 - d0) * frac) / 127.0
+                    }
+                };
+                if dens <= 0.0 {
+                    continue;
+                }
+                let na = ((pa as f32 * (1.0 - dens) + fa * dens).round() as u32).min(31);
+                if fog_alpha_only {
+                    self.fb_hd[i] = (na << 24) | (px & 0x00FF_FFFF);
+                } else {
                     let r = (((px >> 16) & 0xFF) as f32 * (1.0 - dens) + fr * dens) as u32;
                     let g = (((px >> 8) & 0xFF) as f32 * (1.0 - dens) + fg * dens) as u32;
                     let b = ((px & 0xFF) as f32 * (1.0 - dens) + fb_c * dens) as u32;
-                    self.fb[i] = a | (r.min(255) << 16) | (g.min(255) << 8) | b.min(255);
+                    self.fb_hd[i] = (na << 24) | (r.min(255) << 16) | (g.min(255) << 8) | b.min(255);
+                }
+            }
+        }
+
+        // Update 256x192 PPU/Display-Capture framebuffer
+        if s == 1 {
+            self.fb.copy_from_slice(&self.fb_hd);
+        } else {
+            let area_s = (s * s) as u32;
+            for y in 0..192usize {
+                for x in 0..256usize {
+                    let mut a_sum = 0u32;
+                    let mut r_sum = 0u32;
+                    let mut g_sum = 0u32;
+                    let mut b_sum = 0u32;
+                    let mut cov = 0u32;
+                    for dy in 0..s {
+                        let row = (y * s + dy) * fb_w + x * s;
+                        for dx in 0..s {
+                            let p = self.fb_hd[row + dx];
+                            let a = (p >> 24) & 0x1F;
+                            if a > 0 {
+                                a_sum += a;
+                                r_sum += (p >> 16) & 0xFF;
+                                g_sum += (p >> 8) & 0xFF;
+                                b_sum += p & 0xFF;
+                                cov += 1;
+                            }
+                        }
+                    }
+                    self.fb[y * 256 + x] = if cov == 0 {
+                        0
+                    } else {
+                        let a = (a_sum / area_s).max(1).min(31);
+                        let r = r_sum / cov;
+                        let g = g_sum / cov;
+                        let b = b_sum / cov;
+                        (a << 24) | (r << 16) | (g << 8) | b
+                    };
                 }
             }
         }
@@ -1148,14 +1365,21 @@ impl Gx {
             return;
         }
 
+        let s = self.res_scale.clamp(1, 4);
+        let fb_w = 256 * s;
+        let fb_h = 192 * s;
+        let sf = s as f32;
+
         let vp = poly.viewport;
-        let vp_w = (vp[2] - vp[0] + 1).max(1) as f32;
-        let vp_h = (vp[3] - vp[1] + 1).max(1) as f32;
+        let vp_w = (vp[2] - vp[0] + 1).max(1) as f32 * sf;
+        let vp_h = (vp[3] - vp[1] + 1).max(1) as f32 * sf;
+        let vp_x0 = vp[0] as f32 * sf;
+        let vp_y0 = (191 - vp[3]) as f32 * sf;
 
         let project = |v: &Vertex| -> (f32, f32, f32, f32) {
             let inv_w = 1.0 / v.w;
-            let sx = vp[0] as f32 + (v.x * inv_w + 1.0) * 0.5 * vp_w;
-            let sy = (191 - vp[3]) as f32 + (1.0 - v.y * inv_w) * 0.5 * vp_h;
+            let sx = vp_x0 + (v.x * inv_w + 1.0) * 0.5 * vp_w;
+            let sy = vp_y0 + (1.0 - v.y * inv_w) * 0.5 * vp_h;
             let sz = (v.z * inv_w + 1.0) * 0.5;
             (sx, sy, sz, inv_w)
         };
@@ -1179,93 +1403,201 @@ impl Gx {
         }
 
         let min_x = x0.min(x1).min(x2).floor().max(0.0) as i32;
-        let max_x = x0.max(x1).max(x2).ceil().min(255.0) as i32;
+        let max_x = x0.max(x1).max(x2).ceil().min((fb_w - 1) as f32) as i32;
         let min_y = y0.min(y1).min(y2).floor().max(0.0) as i32;
-        let max_y = y0.max(y1).max(y2).ceil().min(191.0) as i32;
+        let max_y = y0.max(y1).max(y2).ceil().min((fb_h - 1) as f32) as i32;
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
 
         let inv_area = 1.0 / area;
+        let de0_dx = -(y2 - y1) * inv_area;
+        let de0_dy = (x2 - x1) * inv_area;
+        let de1_dx = -(y0 - y2) * inv_area;
+        let de1_dy = (x0 - x2) * inv_area;
+
+        let poly_mode = (poly.attr >> 4) & 3;
         let poly_alpha = ((poly.attr >> 16) & 0x1F) as u8;
+        let poly_id = ((poly.attr >> 24) & 0x3F) as u8;
+        let poly_fog = if (poly.attr & (1 << 15)) != 0 { 1u8 } else { 0u8 };
+        let equal_depth = (poly.attr & (1 << 14)) != 0;
+        let translucent_depth_write = (poly.attr & (1 << 11)) != 0;
         let tex_fmt = (poly.tex_param >> 26) & 7;
         let alpha_test_en = (self.disp3dcnt & (1 << 2)) != 0;
+        let highlight_mode = (self.disp3dcnt & (1 << 1)) != 0;
+        let is_shadow_mask = poly_mode == 3 && poly_id == 0;
+        let is_shadow_draw = poly_mode == 3 && poly_id != 0;
+
+        let fx0 = min_x as f32 + 0.5;
+        let fy0 = min_y as f32 + 0.5;
+        let mut e0_row = ((x2 - x1) * (fy0 - y1) - (y2 - y1) * (fx0 - x1)) * inv_area;
+        let mut e1_row = ((x0 - x2) * (fy0 - y2) - (y0 - y2) * (fx0 - x2)) * inv_area;
+
+        let r0w = v0.r * w0;
+        let r1w = v1.r * w1;
+        let r2w = v2.r * w2;
+        let g0w = v0.g * w0;
+        let g1w = v1.g * w1;
+        let g2w = v2.g * w2;
+        let b0w = v0.b * w0;
+        let b1w = v1.b * w1;
+        let b2w = v2.b * w2;
+        let u0w = v0.u * w0;
+        let u1w = v1.u * w1;
+        let u2w = v2.u * w2;
+        let v0w = v0.v * w0;
+        let v1w = v1.v * w1;
+        let v2w = v2.v * w2;
 
         for py in min_y..=max_y {
-            let fy = py as f32 + 0.5;
+            let mut e0 = e0_row;
+            let mut e1 = e1_row;
+            let row_base = (py as usize) * fb_w;
             for px in min_x..=max_x {
-                let fx = px as f32 + 0.5;
-                let e0 = ((x2 - x1) * (fy - y1) - (y2 - y1) * (fx - x1)) * inv_area;
-                let e1 = ((x0 - x2) * (fy - y2) - (y0 - y2) * (fx - x2)) * inv_area;
                 let e2 = 1.0 - e0 - e1;
+                if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
+                    let z = e0 * z0 + e1 * z1 + e2 * z2;
+                    if (0.0..=1.0).contains(&z) {
+                        let idx = row_base + (px as usize);
+                        let depth_pass = if equal_depth {
+                            z <= self.depth_buf[idx] + 0.0005
+                        } else {
+                            z <= self.depth_buf[idx]
+                        };
 
-                if e0 < 0.0 || e1 < 0.0 || e2 < 0.0 {
-                    continue;
-                }
+                        if is_shadow_mask {
+                            if !depth_pass {
+                                self.stencil_buf[idx] = 1;
+                            }
+                            e0 += de0_dx;
+                            e1 += de1_dx;
+                            continue;
+                        }
 
-                let z = e0 * z0 + e1 * z1 + e2 * z2;
-                let idx = (py as usize) * 256 + (px as usize);
-                let equal_depth = (poly.attr & (1 << 14)) != 0;
-                if z < 0.0 || z > 1.0 {
-                    continue;
-                }
-                if equal_depth {
-                    if z > self.depth_buf[idx] + 0.0005 {
-                        continue;
+                        if is_shadow_draw {
+                            if self.stencil_buf[idx] == 0
+                                || !depth_pass
+                                || (self.poly_id_buf[idx] & 0x3F) == poly_id
+                            {
+                                e0 += de0_dx;
+                                e1 += de1_dx;
+                                continue;
+                            }
+                            self.stencil_buf[idx] = 0;
+                        } else if !depth_pass {
+                            e0 += de0_dx;
+                            e1 += de1_dx;
+                            continue;
+                        }
+
+                        let inv_w = e0 * w0 + e1 * w1 + e2 * w2;
+                        let w = 1.0 / inv_w;
+
+                        let mut r = (e0 * r0w + e1 * r1w + e2 * r2w) * w;
+                        let mut g = (e0 * g0w + e1 * g1w + e2 * g2w) * w;
+                        let mut b = (e0 * b0w + e1 * b1w + e2 * b2w) * w;
+                        let mut a = poly_alpha;
+
+                        let toon_rgb = if poly_mode == 2 {
+                            let tidx = ((r * 31.0).clamp(0.0, 31.0)) as usize;
+                            Some(rgb555_to_f32(self.toon_table[tidx]))
+                        } else {
+                            None
+                        };
+
+                        if let Some((tr, tg, tb)) = toon_rgb {
+                            if !highlight_mode {
+                                r = tr;
+                                g = tg;
+                                b = tb;
+                            } else {
+                                g = r;
+                                b = r;
+                            }
+                        }
+
+                        if tex_en && tex_fmt != 0 {
+                            let u = (e0 * u0w + e1 * u1w + e2 * u2w) * w;
+                            let v = (e0 * v0w + e1 * v1w + e2 * v2w) * w;
+                            let (tr, tg, tb, ta) = sample_texture(vram, poly.tex_param, poly.pltt_base, u, v);
+                            if poly_mode == 1 {
+                                // Decal mode: blend texture over vertex color by texture alpha; output alpha = poly_alpha
+                                let taf = ta as f32 / 31.0;
+                                r = tr * taf + r * (1.0 - taf);
+                                g = tg * taf + g * (1.0 - taf);
+                                b = tb * taf + b * (1.0 - taf);
+                            } else {
+                                if ta == 0 {
+                                    e0 += de0_dx;
+                                    e1 += de1_dx;
+                                    continue;
+                                }
+                                r *= tr;
+                                g *= tg;
+                                b *= tb;
+                                a = ((a as u16 * ta as u16) / 31) as u8;
+                            }
+                        }
+
+                        if let Some((hr, hg, hb)) = toon_rgb {
+                            if highlight_mode {
+                                r = (r + hr).min(1.0);
+                                g = (g + hg).min(1.0);
+                                b = (b + hb).min(1.0);
+                            }
+                        }
+
+                        if a == 0 || (alpha_test_en && a <= self.alpha_test_ref) {
+                            e0 += de0_dx;
+                            e1 += de1_dx;
+                            continue;
+                        }
+
+                        let r8 = (r * 255.0).clamp(0.0, 255.0) as u32;
+                        let g8 = (g * 255.0).clamp(0.0, 255.0) as u32;
+                        let b8 = (b * 255.0).clamp(0.0, 255.0) as u32;
+
+                        if a < 31 {
+                            let dst_meta = self.poly_id_buf[idx];
+                            // NDS hardware prevents translucent self-blending with the same Polygon ID
+                            if (dst_meta & 0x80) != 0 && (dst_meta & 0x3F) == poly_id {
+                                e0 += de0_dx;
+                                e1 += de1_dx;
+                                continue;
+                            }
+                            if alpha_blend_en && (self.fb_hd[idx] >> 24) > 0 {
+                                let dst = self.fb_hd[idx];
+                                let aa = (a as u32) + 1;
+                                let inv = 32 - aa;
+                                let dr = (dst >> 16) & 0xFF;
+                                let dg = (dst >> 8) & 0xFF;
+                                let db = dst & 0xFF;
+                                let nr = ((r8 * aa + dr * inv) >> 5).min(255);
+                                let ng = ((g8 * aa + dg * inv) >> 5).min(255);
+                                let nb = ((b8 * aa + db * inv) >> 5).min(255);
+                                let na = a.max((dst >> 24) as u8) as u32;
+                                self.fb_hd[idx] = (na << 24) | (nr << 16) | (ng << 8) | nb;
+                            } else {
+                                self.fb_hd[idx] = ((a as u32) << 24) | (r8 << 16) | (g8 << 8) | b8;
+                            }
+                            if translucent_depth_write {
+                                self.depth_buf[idx] = z;
+                            }
+                            self.poly_id_buf[idx] = 0x80 | poly_id;
+                            self.fog_buf[idx] = poly_fog;
+                        } else {
+                            self.depth_buf[idx] = z;
+                            self.poly_id_buf[idx] = poly_id;
+                            self.fog_buf[idx] = poly_fog;
+                            self.fb_hd[idx] = (31u32 << 24) | (r8 << 16) | (g8 << 8) | b8;
+                        }
                     }
-                } else if z > self.depth_buf[idx] {
-                    continue;
                 }
-
-                let inv_w = e0 * w0 + e1 * w1 + e2 * w2;
-                let w = 1.0 / inv_w;
-
-                let mut r = (e0 * v0.r * w0 + e1 * v1.r * w1 + e2 * v2.r * w2) * w;
-                let mut g = (e0 * v0.g * w0 + e1 * v1.g * w1 + e2 * v2.g * w2) * w;
-                let mut b = (e0 * v0.b * w0 + e1 * v1.b * w1 + e2 * v2.b * w2) * w;
-                let mut a = poly_alpha;
-
-                if tex_en && tex_fmt != 0 {
-                    let u = (e0 * v0.u * w0 + e1 * v1.u * w1 + e2 * v2.u * w2) * w;
-                    let v = (e0 * v0.v * w0 + e1 * v1.v * w1 + e2 * v2.v * w2) * w;
-                    let (tr, tg, tb, ta) = sample_texture(vram, poly.tex_param, poly.pltt_base, u, v);
-                    if ta == 0 {
-                        continue;
-                    }
-                    r *= tr;
-                    g *= tg;
-                    b *= tb;
-                    a = ((a as u16 * ta as u16) / 31) as u8;
-                }
-
-                if a == 0 || (alpha_test_en && a <= self.alpha_test_ref) {
-                    continue;
-                }
-
-                let r8 = (r * 255.0).clamp(0.0, 255.0) as u32;
-                let g8 = (g * 255.0).clamp(0.0, 255.0) as u32;
-                let b8 = (b * 255.0).clamp(0.0, 255.0) as u32;
-
-                let translucent_depth_write = (poly.attr & (1 << 11)) != 0;
-                if alpha_blend_en && a < 31 && (self.fb[idx] >> 24) > 0 {
-                    let dst = self.fb[idx];
-                    let aa = (a as u32) + 1;
-                    let inv = 32 - aa;
-                    let dr = (dst >> 16) & 0xFF;
-                    let dg = (dst >> 8) & 0xFF;
-                    let db = dst & 0xFF;
-                    let nr = ((r8 * aa + dr * inv) >> 5).min(255);
-                    let ng = ((g8 * aa + dg * inv) >> 5).min(255);
-                    let nb = ((b8 * aa + db * inv) >> 5).min(255);
-                    let na = a.max((dst >> 24) as u8) as u32;
-                    if translucent_depth_write {
-                        self.depth_buf[idx] = z;
-                    }
-                    self.fb[idx] = (na << 24) | (nr << 16) | (ng << 8) | nb;
-                } else {
-                    if a == 31 || translucent_depth_write {
-                        self.depth_buf[idx] = z;
-                    }
-                    self.fb[idx] = ((a as u32) << 24) | (r8 << 16) | (g8 << 8) | b8;
-                }
+                e0 += de0_dx;
+                e1 += de1_dx;
             }
+            e0_row += de0_dy;
+            e1_row += de1_dy;
         }
     }
 }
@@ -1504,5 +1836,54 @@ mod tests {
         gx.write_io(0x380, 0xABCD_0000, 0xFFFF_0000);
         assert_eq!(gx.toon_table[0], 0x5678);
         assert_eq!(gx.toon_table[1], 0xABCD);
+    }
+
+    #[test]
+    fn test_box_test_inside_and_outside_frustum() {
+        let mut gx = Gx::new();
+        // Identity clip matrix: frustum is [-1, 1]^3
+        // Box inside: (-0.5, -0.5, -0.5) size (1.0, 1.0, 1.0)
+        let p0 = ((-2048i16 as u16) as u32) | (((-2048i16 as u16) as u32) << 16);
+        let p1 = ((-2048i16 as u16) as u32) | ((4096u32) << 16);
+        let p2 = 4096u32 | (4096u32 << 16);
+        gx.exec_cmd(0x70, &[p0, p1, p2]);
+        assert_ne!(gx.read_io(0x600) & 2, 0, "Centered box must be visible");
+
+        // Box strictly to the right: x = 2.0 (8192), dx = 1.0 (4096)
+        let p0_out = (8192u32) | (0u32 << 16);
+        gx.exec_cmd(0x70, &[p0_out, p1, p2]);
+        assert_eq!(gx.read_io(0x600) & 2, 0, "Out-of-frustum box must be culled");
+    }
+
+    #[test]
+    fn test_hd_3d_2x_renders_and_downsamples() {
+        let mut gx = Gx::new();
+        gx.set_res_scale(2);
+        let (buf, cnt) = empty_vram();
+        let vram = VramBanks {
+            a: &buf, b: &buf, c: &buf, d: &buf, e: &buf, f: &buf, g: &buf, h: &buf, i: &buf, cnt,
+        };
+        let poly = Polygon {
+            verts: [
+                Vertex { x: 0.0, y: 0.5, z: 0.0, w: 1.0, r: 0.0, g: 1.0, b: 0.0, u: 0.0, v: 0.0 },
+                Vertex { x: -0.5, y: -0.5, z: 0.0, w: 1.0, r: 0.0, g: 1.0, b: 0.0, u: 0.0, v: 0.0 },
+                Vertex { x: 0.5, y: -0.5, z: 0.0, w: 1.0, r: 0.0, g: 1.0, b: 0.0, u: 0.0, v: 0.0 },
+                Vertex::default(),
+            ],
+            count: 3,
+            attr: (31u32 << 16) | (1 << 7),
+            tex_param: 0,
+            pltt_base: 0,
+            viewport: [0, 0, 255, 191],
+        };
+        gx.pending_poly_list.push(poly);
+        gx.swap_pending = true;
+        gx.swap_buffers_on_vblank(&vram);
+        gx.latch_frame();
+        let (hd, scale) = gx.framebuffer_hd();
+        assert_eq!(scale, 2);
+        assert_eq!(hd.len(), 512 * 384);
+        assert_eq!((hd[192 * 512 + 256] >> 8) & 0xFF, 255);
+        assert_eq!((gx.fb[96 * 256 + 128] >> 8) & 0xFF, 255);
     }
 }
